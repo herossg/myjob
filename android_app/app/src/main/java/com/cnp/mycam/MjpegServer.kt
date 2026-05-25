@@ -1,5 +1,6 @@
 package com.cnp.mycam
 
+import android.util.Log
 import java.io.BufferedOutputStream
 import java.io.DataOutputStream
 import java.io.IOException
@@ -8,6 +9,7 @@ import java.net.Socket
 import java.net.SocketException
 import java.util.Collections
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MjpegServer(
@@ -29,26 +31,41 @@ class MjpegServer(
         if (!running.compareAndSet(false, true)) return
 
         executor.execute {
-            serverSocket = ServerSocket(port)
             while (running.get()) {
-                val client = try {
-                    serverSocket?.accept()
-                } catch (_: Exception) {
-                    null
-                } ?: continue
+                val boundSocket = try {
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(java.net.InetSocketAddress(port))
+                    }
+                } catch (error: Exception) {
+                    Log.e(TAG, "Failed to bind HTTP server on port $port", error)
+                    sleepQuietly(500)
+                    continue
+                }
 
-                executor.execute {
-                    try {
-                        handleClient(client)
-                    } catch (_: SocketException) {
-                        closeQuietly(client)
-                    } catch (_: IOException) {
-                        closeQuietly(client)
-                    } catch (_: InterruptedException) {
-                        closeQuietly(client)
-                        Thread.currentThread().interrupt()
-                    } catch (_: Exception) {
-                        closeQuietly(client)
+                serverSocket = boundSocket
+                Log.i(TAG, "HTTP server listening on port $port")
+                try {
+                    while (running.get() && !boundSocket.isClosed) {
+                        val client = try {
+                            boundSocket.accept()
+                        } catch (_: SocketException) {
+                            break
+                        } catch (error: Exception) {
+                            Log.w(TAG, "Accept failed", error)
+                            continue
+                        }
+
+                        try {
+                            executor.execute { handleClientSafely(client) }
+                        } catch (_: RejectedExecutionException) {
+                            closeQuietly(client)
+                        }
+                    }
+                } finally {
+                    closeQuietly(boundSocket)
+                    if (serverSocket === boundSocket) {
+                        serverSocket = null
                     }
                 }
             }
@@ -70,6 +87,22 @@ class MjpegServer(
         }
         clients.forEach { closeQuietly(it) }
         h264Clients.clear()
+    }
+
+    private fun handleClientSafely(client: Socket) {
+        try {
+            handleClient(client)
+        } catch (_: SocketException) {
+            closeQuietly(client)
+        } catch (_: IOException) {
+            closeQuietly(client)
+        } catch (_: InterruptedException) {
+            closeQuietly(client)
+            Thread.currentThread().interrupt()
+        } catch (error: Exception) {
+            Log.e(TAG, "Client handler failed", error)
+            closeQuietly(client)
+        }
     }
 
     private fun handleClient(socket: Socket) {
@@ -281,5 +314,24 @@ class MjpegServer(
             socket.close()
         } catch (_: IOException) {
         }
+    }
+
+    private fun closeQuietly(socket: ServerSocket) {
+        try {
+            socket.close()
+        } catch (_: IOException) {
+        }
+    }
+
+    private fun sleepQuietly(milliseconds: Long) {
+        try {
+            Thread.sleep(milliseconds)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    companion object {
+        private const val TAG = "MyCamHttpServer"
     }
 }
