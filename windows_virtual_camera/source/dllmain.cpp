@@ -310,22 +310,38 @@ void ScaleNv12(const BYTE* source, UINT32 sourceWidth, UINT32 sourceHeight, BYTE
     const BYTE* srcY = source;
     const BYTE* srcUV = source + sourceWidth * sourceHeight;
 
-    for (UINT32 y = 0; y < destHeight; ++y) {
-        const UINT32 srcRow = static_cast<UINT32>((static_cast<UINT64>(y) * sourceHeight) / destHeight);
-        for (UINT32 x = 0; x < destWidth; ++x) {
-            const UINT32 srcCol = static_cast<UINT32>((static_cast<UINT64>(x) * sourceWidth) / destWidth);
-            dstY[y * destWidth + x] = srcY[srcRow * sourceWidth + srcCol];
+    memset(dstY, 16, destWidth * destHeight);
+    memset(dstUV, 128, destWidth * destHeight / 2);
+
+    UINT32 fitWidth = destWidth;
+    UINT32 fitHeight = static_cast<UINT32>((static_cast<UINT64>(destWidth) * sourceHeight) / sourceWidth);
+    if (fitHeight > destHeight) {
+        fitHeight = destHeight;
+        fitWidth = static_cast<UINT32>((static_cast<UINT64>(destHeight) * sourceWidth) / sourceHeight);
+    }
+    fitWidth = (std::max)(2u, fitWidth & ~1u);
+    fitHeight = (std::max)(2u, fitHeight & ~1u);
+
+    const UINT32 offsetX = ((destWidth - fitWidth) / 2) & ~1u;
+    const UINT32 offsetY = ((destHeight - fitHeight) / 2) & ~1u;
+
+    for (UINT32 y = 0; y < fitHeight; ++y) {
+        const UINT32 srcRow = static_cast<UINT32>((static_cast<UINT64>(y) * sourceHeight) / fitHeight);
+        BYTE* dstRow = dstY + (offsetY + y) * destWidth + offsetX;
+        for (UINT32 x = 0; x < fitWidth; ++x) {
+            const UINT32 srcCol = static_cast<UINT32>((static_cast<UINT64>(x) * sourceWidth) / fitWidth);
+            dstRow[x] = srcY[srcRow * sourceWidth + srcCol];
         }
     }
 
-    for (UINT32 y = 0; y < destHeight / 2; ++y) {
-        const UINT32 srcRow = static_cast<UINT32>((static_cast<UINT64>(y) * (sourceHeight / 2)) / (destHeight / 2));
-        for (UINT32 x = 0; x < destWidth; x += 2) {
-            const UINT32 srcCol = static_cast<UINT32>((static_cast<UINT64>(x) * sourceWidth) / destWidth) & ~1u;
+    for (UINT32 y = 0; y < fitHeight / 2; ++y) {
+        const UINT32 srcRow = static_cast<UINT32>((static_cast<UINT64>(y) * (sourceHeight / 2)) / (fitHeight / 2));
+        BYTE* dstRow = dstUV + ((offsetY / 2) + y) * destWidth + offsetX;
+        for (UINT32 x = 0; x < fitWidth; x += 2) {
+            const UINT32 srcCol = static_cast<UINT32>((static_cast<UINT64>(x) * sourceWidth) / fitWidth) & ~1u;
             const UINT32 srcIndex = srcRow * sourceWidth + srcCol;
-            const UINT32 dstIndex = y * destWidth + x;
-            dstUV[dstIndex] = srcUV[srcIndex];
-            dstUV[dstIndex + 1] = srcUV[srcIndex + 1];
+            dstRow[x] = srcUV[srcIndex];
+            dstRow[x + 1] = srcUV[srcIndex + 1];
         }
     }
 }

@@ -375,6 +375,8 @@ internal sealed class MyCamForm : Form
         }
 
         capture.Set(CvProps.BufferSize, 1);
+        capture.Set(CvProps.FrameWidth, phoneStreamWidth);
+        capture.Set(CvProps.FrameHeight, phoneStreamHeight);
         capture.Set(CvProps.Fps, 30);
         return capture;
     }
