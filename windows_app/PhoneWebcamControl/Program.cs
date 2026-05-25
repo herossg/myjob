@@ -34,8 +34,12 @@ internal sealed class MyCamForm : Form
 
     private readonly Label titleLabel = new();
     private readonly Label statusLabel = new();
+    private readonly Panel headerPanel = new();
+    private readonly Panel previewPanel = new();
+    private readonly Panel footerPanel = new();
     private readonly PictureBox previewBox = new();
     private readonly Label previewOverlay = new();
+    private readonly Button chromeToggleButton = new();
     private readonly Button usbButton = new();
     private readonly Button phoneButton = new();
     private readonly Button cameraButton = new();
@@ -60,6 +64,7 @@ internal sealed class MyCamForm : Form
     private bool installing;
     private bool allowExit;
     private bool updatingResolutionBox;
+    private bool controlsHidden;
     private int phoneStreamWidth = 640;
     private int phoneStreamHeight = 360;
     private int virtualPreviewFailures;
@@ -118,13 +123,10 @@ internal sealed class MyCamForm : Form
 
     private void BuildUi()
     {
-        var header = new Panel
-        {
-            Dock = DockStyle.Top,
-            Height = 108,
-            BackColor = Color.White,
-            Padding = new Padding(28, 16, 28, 12),
-        };
+        headerPanel.Dock = DockStyle.Top;
+        headerPanel.Height = 108;
+        headerPanel.BackColor = Color.White;
+        headerPanel.Padding = new Padding(28, 16, 28, 12);
 
         titleLabel.Text = "MyCam";
         titleLabel.Font = new Font("Segoe UI", 22, FontStyle.Bold);
@@ -162,7 +164,7 @@ internal sealed class MyCamForm : Form
         testButton.Location = new Point(838, 58);
         testButton.Click += async (_, _) => await TestVirtualCameraAsync();
 
-        header.Controls.AddRange(new Control[]
+        headerPanel.Controls.AddRange(new Control[]
         {
             titleLabel, statusLabel, autoUsbCheck, usbButton, phoneButton, cameraButton, testButton
         });
@@ -179,23 +181,27 @@ internal sealed class MyCamForm : Form
         previewOverlay.Dock = DockStyle.Fill;
         previewOverlay.Font = new Font("Segoe UI", 12);
 
-        var previewPanel = new Panel
-        {
-            Dock = DockStyle.Fill,
-            BackColor = Color.FromArgb(18, 21, 27),
-            Padding = new Padding(16, 12, 16, 12),
-        };
+        chromeToggleButton.Text = "UI 숨김";
+        chromeToggleButton.Size = new Size(78, 28);
+        chromeToggleButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        chromeToggleButton.FlatStyle = FlatStyle.System;
+        chromeToggleButton.Click += (_, _) => ToggleControls();
+
+        previewPanel.Dock = DockStyle.Fill;
+        previewPanel.BackColor = Color.FromArgb(18, 21, 27);
+        previewPanel.Padding = new Padding(16, 12, 16, 12);
+        previewPanel.Resize += (_, _) => PositionChromeToggleButton();
         previewPanel.Controls.Add(previewBox);
         previewPanel.Controls.Add(previewOverlay);
+        previewPanel.Controls.Add(chromeToggleButton);
         previewOverlay.BringToFront();
+        chromeToggleButton.BringToFront();
+        PositionChromeToggleButton();
 
-        var footer = new Panel
-        {
-            Dock = DockStyle.Bottom,
-            Height = 110,
-            BackColor = Color.White,
-            Padding = new Padding(24, 10, 24, 10),
-        };
+        footerPanel.Dock = DockStyle.Bottom;
+        footerPanel.Height = 110;
+        footerPanel.BackColor = Color.White;
+        footerPanel.Padding = new Padding(24, 10, 24, 10);
 
         installButton.Text = "드라이버 설치/복구";
         installButton.Size = new Size(140, 32);
@@ -235,11 +241,29 @@ internal sealed class MyCamForm : Form
         bottomLabel.Font = new Font("Segoe UI", 9);
         bottomLabel.ForeColor = Color.FromArgb(63, 70, 82);
 
-        footer.Controls.AddRange(new Control[] { installButton, decodeModeBox, zoomOutButton, zoomInButton, autoFocusButton, resolutionBox, bottomLabel });
+        footerPanel.Controls.AddRange(new Control[] { installButton, decodeModeBox, zoomOutButton, zoomInButton, autoFocusButton, resolutionBox, bottomLabel });
 
         Controls.Add(previewPanel);
-        Controls.Add(footer);
-        Controls.Add(header);
+        Controls.Add(footerPanel);
+        Controls.Add(headerPanel);
+    }
+
+    private void PositionChromeToggleButton()
+    {
+        chromeToggleButton.Location = new Point(
+            Math.Max(8, previewPanel.ClientSize.Width - chromeToggleButton.Width - 18),
+            14);
+    }
+
+    private void ToggleControls()
+    {
+        controlsHidden = !controlsHidden;
+        headerPanel.Visible = !controlsHidden;
+        footerPanel.Visible = !controlsHidden;
+        previewPanel.Padding = controlsHidden ? Padding.Empty : new Padding(16, 12, 16, 12);
+        chromeToggleButton.Text = controlsHidden ? "UI 표시" : "UI 숨김";
+        chromeToggleButton.BringToFront();
+        PositionChromeToggleButton();
     }
 
     private void BuildTray()
