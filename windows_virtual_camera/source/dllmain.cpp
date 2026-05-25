@@ -44,7 +44,7 @@ constexpr UINT32 kHeight = 360;
 constexpr UINT32 kFps = 30;
 constexpr LONGLONG kFrameDuration = 10'000'000 / kFps;
 constexpr DWORD kMaxReusableFrameAgeMs = 750;
-constexpr bool kUseDirectDxgiSamples = false;
+constexpr bool kUseDirectDxgiSamples = true;
 constexpr DWORD kLumaBytes = kWidth * kHeight;
 constexpr DWORD kImageBytes = kWidth * kHeight * 3 / 2;
 constexpr DWORD kYuy2Bytes = kWidth * kHeight * 2;
@@ -609,7 +609,7 @@ private:
 
             if (d3dDecodeEnabled_) {
                 DecodedFrame candidate;
-                hr = CopySampleToGpuTexture(producedSample.Get(), candidate);
+                hr = CopySampleToGpuTexture(producedSample.Get(), candidate, !kUseDirectDxgiSamples);
                 if (SUCCEEDED(hr)) {
                     decodedFrame = candidate;
                     continue;
@@ -627,7 +627,7 @@ private:
         }
     }
 
-    HRESULT CopySampleToGpuTexture(IMFSample* sample, DecodedFrame& decodedFrame) {
+    HRESULT CopySampleToGpuTexture(IMFSample* sample, DecodedFrame& decodedFrame, bool includeCpuCopy) {
         if (sample == nullptr || d3dDevice_ == nullptr || d3dContext_ == nullptr) return E_INVALIDARG;
 
         ComPtr<IMFMediaBuffer> buffer;
@@ -645,9 +645,11 @@ private:
         UINT subresource = 0;
         dxgiBuffer->GetSubresourceIndex(&subresource);
 
-        HRESULT cpuCopyHr = CopyTextureToCpuNv12(sourceTexture.Get(), decodedFrame);
-        if (FAILED(cpuCopyHr)) {
-            return cpuCopyHr;
+        if (includeCpuCopy) {
+            HRESULT cpuCopyHr = CopyTextureToCpuNv12(sourceTexture.Get(), decodedFrame);
+            if (FAILED(cpuCopyHr)) {
+                return cpuCopyHr;
+            }
         }
 
         D3D11_TEXTURE2D_DESC sourceDesc{};
