@@ -1,8 +1,6 @@
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -57,24 +55,17 @@ internal sealed class MyCamForm : Form
     private readonly CvMat virtualPreviewFrame = new();
 
     private string? adbPath;
-    private string? ffmpegPath;
     private CvCapture? virtualPreviewCapture;
-    private Process? h264PreviewProcess;
-    private CancellationTokenSource? h264PreviewCts;
-    private Task? h264PreviewTask;
     private bool streamOk;
     private bool installing;
     private bool allowExit;
     private bool updatingResolutionBox;
-    private bool h264PreviewStarting;
     private int phoneStreamWidth = 640;
     private int phoneStreamHeight = 360;
     private int virtualPreviewFailures;
     private int virtualPreviewBlackFrames;
     private DateTime virtualPreviewDisabledUntil = DateTime.MinValue;
     private DateTime lastHttpPreviewAttempt = DateTime.MinValue;
-    private DateTime lastH264PreviewFrameAt = DateTime.MinValue;
-    private DateTime h264PreviewDisabledUntil = DateTime.MaxValue;
 
     public MyCamForm()
     {
@@ -113,7 +104,6 @@ internal sealed class MyCamForm : Form
         };
         FormClosed += (_, _) =>
         {
-            StopH264Preview();
             DisposePreviewCapture();
         };
 
@@ -295,8 +285,7 @@ internal sealed class MyCamForm : Form
 
     private async Task RefreshPreviewAsync()
     {
-        await EnsureH264PreviewAsync();
-        if (DateTime.UtcNow - lastH264PreviewFrameAt < TimeSpan.FromMilliseconds(700))
+        if (TryRefreshVirtualCameraPreview())
         {
             return;
         }
@@ -424,213 +413,6 @@ internal sealed class MyCamForm : Form
         }
     }
 
-    private async Task EnsureH264PreviewAsync()
-    {
-        if (IsH264PreviewRunning()) return;
-        if (h264PreviewStarting || !streamOk) return;
-        if (DateTime.UtcNow < h264PreviewDisabledUntil) return;
-
-        h264PreviewStarting = true;
-        try
-        {
-            ffmpegPath ??= await FindExecutableAsync("ffmpeg.exe");
-            if (ffmpegPath == null)
-            {
-                LogControl("ffmpeg.exe not found.");
-                return;
-            }
-
-            StopH264Preview();
-            h264PreviewCts = new CancellationTokenSource();
-            LogControl($"Starting H.264 preview: ffmpeg={ffmpegPath}, size={phoneStreamWidth}x{phoneStreamHeight}");
-            h264PreviewTask = Task.Run(() => RunH264PreviewLoop(ffmpegPath, phoneStreamWidth, phoneStreamHeight, h264PreviewCts.Token));
-        }
-        catch (Exception error)
-        {
-            LogControl("Failed to start H.264 preview.", error);
-        }
-        finally
-        {
-            h264PreviewStarting = false;
-        }
-    }
-
-    private void RunH264PreviewLoop(string ffmpeg, int width, int height, CancellationToken token)
-    {
-        var frameSize = width * height * 3;
-        var decodedFrames = 0;
-        var startInfo = new ProcessStartInfo(ffmpeg)
-        {
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-        };
-        startInfo.ArgumentList.Add("-hide_banner");
-        startInfo.ArgumentList.Add("-loglevel");
-        startInfo.ArgumentList.Add("error");
-        startInfo.ArgumentList.Add("-fflags");
-        startInfo.ArgumentList.Add("nobuffer");
-        startInfo.ArgumentList.Add("-flags");
-        startInfo.ArgumentList.Add("low_delay");
-        startInfo.ArgumentList.Add("-probesize");
-        startInfo.ArgumentList.Add("32");
-        startInfo.ArgumentList.Add("-analyzeduration");
-        startInfo.ArgumentList.Add("0");
-        startInfo.ArgumentList.Add("-f");
-        startInfo.ArgumentList.Add("h264");
-        startInfo.ArgumentList.Add("-i");
-        startInfo.ArgumentList.Add("http://127.0.0.1:8080/h264");
-        startInfo.ArgumentList.Add("-vf");
-        startInfo.ArgumentList.Add($"scale={width}:{height}");
-        startInfo.ArgumentList.Add("-pix_fmt");
-        startInfo.ArgumentList.Add("bgr24");
-        startInfo.ArgumentList.Add("-f");
-        startInfo.ArgumentList.Add("rawvideo");
-        startInfo.ArgumentList.Add("pipe:1");
-
-        var process = new Process { StartInfo = startInfo };
-        try
-        {
-            h264PreviewProcess = process;
-            process.ErrorDataReceived += (_, e) =>
-            {
-                if (!string.IsNullOrWhiteSpace(e.Data))
-                {
-                    LogControl("ffmpeg: " + e.Data);
-                }
-            };
-            process.Start();
-            process.BeginErrorReadLine();
-
-            var buffer = new byte[frameSize];
-            var output = process.StandardOutput.BaseStream;
-            while (!token.IsCancellationRequested)
-            {
-                if (!ReadExactly(output, buffer, frameSize, token)) break;
-                decodedFrames++;
-                var frame = new byte[frameSize];
-                Buffer.BlockCopy(buffer, 0, frame, 0, frameSize);
-
-                if (!IsDisposed && IsHandleCreated)
-                {
-                    BeginInvoke(() =>
-                    {
-                        try
-                        {
-                            using var bitmap = Bgr24ToBitmap(frame, width, height);
-                            var old = previewBox.Image;
-                            previewBox.Image = new Bitmap(bitmap);
-                            old?.Dispose();
-                            previewOverlay.Visible = false;
-                            lastH264PreviewFrameAt = DateTime.UtcNow;
-                        }
-                        catch (Exception error)
-                        {
-                            LogControl("Failed to show H.264 preview frame.", error);
-                        }
-                    });
-                }
-            }
-        }
-        catch (Exception error)
-        {
-            if (!token.IsCancellationRequested)
-            {
-                LogControl("H.264 preview loop failed.", error);
-            }
-        }
-        finally
-        {
-            if (!token.IsCancellationRequested && decodedFrames == 0)
-            {
-                h264PreviewDisabledUntil = DateTime.UtcNow.AddSeconds(10);
-                LogControl("H.264 preview produced no frames. Disabled for 10 seconds.");
-            }
-            try
-            {
-                if (!process.HasExited)
-                {
-                    process.Kill(true);
-                }
-            }
-            catch
-            {
-            }
-
-            if (ReferenceEquals(h264PreviewProcess, process))
-            {
-                h264PreviewProcess = null;
-            }
-            process.Dispose();
-        }
-    }
-
-    private static bool ReadExactly(Stream stream, byte[] buffer, int length, CancellationToken token)
-    {
-        var offset = 0;
-        while (offset < length && !token.IsCancellationRequested)
-        {
-            var read = stream.Read(buffer, offset, length - offset);
-            if (read <= 0) return false;
-            offset += read;
-        }
-        return offset == length;
-    }
-
-    private static Bitmap Bgr24ToBitmap(byte[] bgr, int width, int height)
-    {
-        var bitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
-        var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, bitmap.PixelFormat);
-        try
-        {
-            var rowSize = width * 3;
-            for (var y = 0; y < height; y++)
-            {
-                Marshal.Copy(bgr, y * rowSize, data.Scan0 + y * data.Stride, rowSize);
-            }
-        }
-        finally
-        {
-            bitmap.UnlockBits(data);
-        }
-        return bitmap;
-    }
-
-    private void StopH264Preview()
-    {
-        h264PreviewCts?.Cancel();
-        try
-        {
-            if (IsH264PreviewRunning())
-            {
-                h264PreviewProcess?.Kill(true);
-            }
-        }
-        catch
-        {
-        }
-        h264PreviewProcess?.Dispose();
-        h264PreviewProcess = null;
-        h264PreviewCts?.Dispose();
-        h264PreviewCts = null;
-        h264PreviewTask = null;
-        lastH264PreviewFrameAt = DateTime.MinValue;
-    }
-
-    private bool IsH264PreviewRunning()
-    {
-        try
-        {
-            return h264PreviewProcess is { HasExited: false };
-        }
-        catch
-        {
-            h264PreviewProcess = null;
-            return false;
-        }
-    }
-
     private async Task<bool> IsStreamHealthyAsync()
     {
         try
@@ -680,7 +462,6 @@ internal sealed class MyCamForm : Form
     {
         if (updatingResolutionBox || resolutionBox.SelectedItem is not ResolutionOptionItem item) return;
         await SendControlAsync("/control/resolution?index=" + item.Index.ToString(CultureInfo.InvariantCulture));
-        StopH264Preview();
         ResetVirtualPreviewCapture();
     }
 
@@ -696,7 +477,7 @@ internal sealed class MyCamForm : Form
             {
                 phoneStreamWidth = status.Width;
                 phoneStreamHeight = status.Height;
-                StopH264Preview();
+                ResetVirtualPreviewCapture();
             }
 
             UpdateResolutionBox(status);
@@ -847,22 +628,15 @@ internal sealed class MyCamForm : Form
 
     private async Task TestVirtualCameraAsync()
     {
-        var ffmpeg = await FindExecutableAsync("ffmpeg.exe");
-        if (ffmpeg == null)
+        await Task.Yield();
+        using var capture = OpenVirtualPreviewCapture();
+        if (capture == null)
         {
-            MessageBox.Show(this, "ffmpeg를 찾을 수 없습니다.\n\nwinget install Gyan.FFmpeg 명령으로 설치한 뒤 다시 시도하세요.", "MyCam");
+            MessageBox.Show(this, "MyCam 가상 카메라를 열 수 없습니다.", "MyCam");
             return;
         }
 
-        var result = await RunProcessAsync(ffmpeg, "-hide_banner -f dshow -list_devices true -i dummy", 8000);
-        if (!result.Output.Contains("MyCam", StringComparison.OrdinalIgnoreCase) &&
-            !result.Error.Contains("MyCam", StringComparison.OrdinalIgnoreCase))
-        {
-            MessageBox.Show(this, "MyCam 가상 카메라 장치를 찾지 못했습니다.", "MyCam");
-            return;
-        }
-
-        MessageBox.Show(this, "MyCam 가상 카메라 장치가 Windows에 등록되어 있습니다.", "MyCam");
+        MessageBox.Show(this, "MyCam 가상 카메라를 정상적으로 열었습니다.", "MyCam");
     }
 
     private void SaveDecodeMode()
@@ -969,31 +743,6 @@ internal sealed class MyCamForm : Form
             current = current.Parent;
         }
         return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", ".."));
-    }
-
-    private static async Task<string?> FindExecutableAsync(string name)
-    {
-        var local = Path.Combine(AppContext.BaseDirectory, name);
-        if (File.Exists(local)) return local;
-
-        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
-        foreach (var dir in path.Split(Path.PathSeparator))
-        {
-            try
-            {
-                var candidate = Path.Combine(dir.Trim(), name);
-                if (File.Exists(candidate)) return candidate;
-            }
-            catch
-            {
-            }
-        }
-
-        var where = await RunProcessAsync("where", name, 3000);
-        var first = (where.Output + where.Error)
-            .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-            .FirstOrDefault(File.Exists);
-        return first;
     }
 
     private static async Task<ProcessResult> RunProcessAsync(string fileName, string arguments, int timeoutMs)
