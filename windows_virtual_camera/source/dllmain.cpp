@@ -43,6 +43,7 @@ constexpr UINT32 kWidth = 640;
 constexpr UINT32 kHeight = 360;
 constexpr UINT32 kFps = 30;
 constexpr LONGLONG kFrameDuration = 10'000'000 / kFps;
+constexpr DWORD kMaxReusableFrameAgeMs = 750;
 constexpr bool kUseDirectDxgiSamples = false;
 constexpr DWORD kLumaBytes = kWidth * kHeight;
 constexpr DWORD kImageBytes = kWidth * kHeight * 3 / 2;
@@ -800,6 +801,7 @@ public:
     bool CopyLatestFrame(BYTE* destination, DWORD length, UINT32& width, UINT32& height) {
         if (destination == nullptr) return false;
         std::lock_guard<std::mutex> lock(frameMutex_);
+        if (GetLatestFrameAgeMsLocked() > kMaxReusableFrameAgeMs) return false;
         const DWORD bytes = Nv12Bytes(latestFrameWidth_, latestFrameHeight_);
         if (latestFrame_.empty() || latestFrame_.size() != bytes || length < bytes) return false;
         memcpy(destination, latestFrame_.data(), bytes);
@@ -819,17 +821,14 @@ public:
             [&]() {
                 return !latestFrame_.empty() && frameSequence_ != lastSeenFrameSequence;
             });
+        frameAgeMs = GetLatestFrameAgeMsLocked();
+        if (frameAgeMs > kMaxReusableFrameAgeMs) return false;
         const DWORD bytes = Nv12Bytes(latestFrameWidth_, latestFrameHeight_);
         if (latestFrame_.empty() || latestFrame_.size() != bytes || length < bytes) return false;
         memcpy(destination, latestFrame_.data(), bytes);
         width = latestFrameWidth_;
         height = latestFrameHeight_;
         lastSeenFrameSequence = frameSequence_;
-        if (latestFrameTime_.time_since_epoch().count() != 0) {
-            frameAgeMs = static_cast<DWORD>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - latestFrameTime_).count());
-        }
         return true;
     }
 
@@ -853,6 +852,8 @@ public:
             [&]() {
                 return latestGpuTexture_ != nullptr && frameSequence_ != lastSeenFrameSequence;
             });
+        frameAgeMs = GetLatestFrameAgeMsLocked();
+        if (frameAgeMs > kMaxReusableFrameAgeMs) return false;
         if (latestGpuTexture_ == nullptr) return false;
         *texture = latestGpuTexture_.Get();
         (*texture)->AddRef();
@@ -860,11 +861,6 @@ public:
         width = latestGpuWidth_;
         height = latestGpuHeight_;
         lastSeenFrameSequence = frameSequence_;
-        if (latestFrameTime_.time_since_epoch().count() != 0) {
-            frameAgeMs = static_cast<DWORD>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - latestFrameTime_).count());
-        }
         return true;
     }
 
@@ -880,17 +876,14 @@ public:
         frameAgeMs = 0;
 
         std::lock_guard<std::mutex> lock(frameMutex_);
+        frameAgeMs = GetLatestFrameAgeMsLocked();
+        if (frameAgeMs > kMaxReusableFrameAgeMs) return false;
         if (latestGpuTexture_ == nullptr) return false;
         *texture = latestGpuTexture_.Get();
         (*texture)->AddRef();
         subresource = latestGpuSubresource_;
         width = latestGpuWidth_;
         height = latestGpuHeight_;
-        if (latestFrameTime_.time_since_epoch().count() != 0) {
-            frameAgeMs = static_cast<DWORD>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - latestFrameTime_).count());
-        }
         return true;
     }
 
@@ -907,6 +900,7 @@ private:
                 wchar_t message[160]{};
                 StringCchPrintfW(message, ARRAYSIZE(message), L"H.264 stream failed: 0x%08X", static_cast<unsigned int>(hr));
                 LogLine(message);
+                ClearLatestFrame();
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(800));
         }
@@ -1027,6 +1021,37 @@ private:
         WinHttpCloseHandle(connect);
         WinHttpCloseHandle(session);
         return hr;
+    }
+
+    DWORD GetLatestFrameAgeMsLocked() const {
+        if (latestFrameTime_.time_since_epoch().count() == 0) {
+            return DWORD_MAX;
+        }
+
+        const auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - latestFrameTime_).count();
+        if (ageMs < 0) {
+            return 0;
+        }
+        if (ageMs > static_cast<long long>(DWORD_MAX)) {
+            return DWORD_MAX;
+        }
+        return static_cast<DWORD>(ageMs);
+    }
+
+    void ClearLatestFrame() {
+        std::lock_guard<std::mutex> lock(frameMutex_);
+        latestFrame_.clear();
+        latestFrameWidth_ = 0;
+        latestFrameHeight_ = 0;
+        latestGpuTexture_.Reset();
+        latestGpuSubresource_ = 0;
+        latestGpuWidth_ = 0;
+        latestGpuHeight_ = 0;
+        latestFrameSourceIsGpu_ = false;
+        latestFrameTime_ = {};
+        frameSequence_++;
+        frameCondition_.notify_all();
     }
 
     HRESULT ReadExact(HINTERNET request, BYTE* destination, DWORD length) {
