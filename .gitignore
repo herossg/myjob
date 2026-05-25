@@ -20,3 +20,5 @@ x64/
 *.lib
 *.dll
 *.exe
+
+windows_app/publish-*/
