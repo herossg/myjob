@@ -1637,29 +1637,14 @@ public:
 
     HRESULT Initialize() {
         ComPtr<IMFMediaType> nv12_640;
-        ComPtr<IMFMediaType> nv12_360p;
-        ComPtr<IMFMediaType> nv12_640_480;
         ComPtr<IMFMediaType> nv12_960;
-        ComPtr<IMFMediaType> nv12_540p;
-        ComPtr<IMFMediaType> nv12_1024_768;
         ComPtr<IMFMediaType> nv12_1280;
-        ComPtr<IMFMediaType> nv12_720p;
         ComPtr<IMFMediaType> nv12_1920;
         HRESULT hr = CreateNv12MediaType(640, 360, &nv12_640);
         if (FAILED(hr)) return hr;
-        hr = CreateNv12MediaType(360, 640, &nv12_360p);
-        if (FAILED(hr)) return hr;
-        hr = CreateNv12MediaType(640, 480, &nv12_640_480);
-        if (FAILED(hr)) return hr;
         hr = CreateNv12MediaType(960, 540, &nv12_960);
         if (FAILED(hr)) return hr;
-        hr = CreateNv12MediaType(540, 960, &nv12_540p);
-        if (FAILED(hr)) return hr;
-        hr = CreateNv12MediaType(1024, 768, &nv12_1024_768);
-        if (FAILED(hr)) return hr;
         hr = CreateNv12MediaType(1280, 720, &nv12_1280);
-        if (FAILED(hr)) return hr;
-        hr = CreateNv12MediaType(720, 1280, &nv12_720p);
         if (FAILED(hr)) return hr;
         hr = CreateNv12MediaType(1920, 1080, &nv12_1920);
         if (FAILED(hr)) return hr;
@@ -1676,13 +1661,8 @@ public:
 
         IMFMediaType* mediaTypes[] = {
             nv12_640.Get(),
-            nv12_360p.Get(),
-            nv12_640_480.Get(),
             nv12_960.Get(),
-            nv12_540p.Get(),
-            nv12_1024_768.Get(),
             nv12_1280.Get(),
-            nv12_720p.Get(),
             nv12_1920.Get(),
         };
         DWORD mediaTypeCount = ARRAYSIZE(mediaTypes);
