@@ -1,0 +1,15 @@
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\x64\Debug\PhoneWebcamSource.dll
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\x64\Debug\PhoneWebcamRegistrar.exe
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\MyCam.pdb
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\build_debug.ps1
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\check_environment.ps1
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\register_source_machine.ps1
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\register_source_user.ps1
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\reset_virtual_camera.ps1
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\reset_windows_camera_app.ps1
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\set_decode_mode.ps1
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\test_phone_stream.ps1
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\test_virtual_camera_ffmpeg.ps1
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\unregister_source_machine.ps1
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\windows_virtual_camera\unregister_source_user.ps1
+C:\Users\heros\개발\camera\windows_app\publish-gpu-stable-samples\MyCam.exe

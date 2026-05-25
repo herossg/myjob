@@ -1,0 +1,5 @@
+opencv-python>=4.9
+Pillow>=10.0
+requests>=2.31
+pyvirtualcam>=0.11
+av>=12.0

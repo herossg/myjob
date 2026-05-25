@@ -1,0 +1,1138 @@
+using System.Diagnostics;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using OpenCvSharp.Extensions;
+using CvCapture = OpenCvSharp.VideoCapture;
+using CvMat = OpenCvSharp.Mat;
+using CvProps = OpenCvSharp.VideoCaptureProperties;
+using CvApis = OpenCvSharp.VideoCaptureAPIs;
+using Cv2 = OpenCvSharp.Cv2;
+
+namespace MyCam;
+
+internal static class Program
+{
+    [STAThread]
+    private static void Main()
+    {
+        ApplicationConfiguration.Initialize();
+        Application.Run(new MyCamForm());
+    }
+}
+
+internal sealed class MyCamForm : Form
+{
+    private const string DriverVersion = "mycam-2026-05-25-9";
+    private static readonly string InstallDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        "PhoneWebcam");
+    private static readonly string ControlLogPath = Path.Combine(InstallDir, "control.log");
+
+    private readonly Label titleLabel = new();
+    private readonly Label statusLabel = new();
+    private readonly PictureBox previewBox = new();
+    private readonly Label previewOverlay = new();
+    private readonly Button usbButton = new();
+    private readonly Button phoneButton = new();
+    private readonly Button cameraButton = new();
+    private readonly Button installButton = new();
+    private readonly Button testButton = new();
+    private readonly Button zoomOutButton = new();
+    private readonly Button zoomInButton = new();
+    private readonly Button autoFocusButton = new();
+    private readonly ComboBox resolutionBox = new();
+    private readonly ComboBox decodeModeBox = new();
+    private readonly CheckBox autoUsbCheck = new();
+    private readonly Label bottomLabel = new();
+    private readonly System.Windows.Forms.Timer monitorTimer = new();
+    private readonly System.Windows.Forms.Timer previewTimer = new();
+    private readonly NotifyIcon trayIcon = new();
+    private readonly HttpClient http = new() { Timeout = TimeSpan.FromMilliseconds(800) };
+    private readonly CvMat virtualPreviewFrame = new();
+
+    private string? adbPath;
+    private string? ffmpegPath;
+    private CvCapture? virtualPreviewCapture;
+    private Process? h264PreviewProcess;
+    private CancellationTokenSource? h264PreviewCts;
+    private Task? h264PreviewTask;
+    private bool streamOk;
+    private bool installing;
+    private bool allowExit;
+    private bool updatingResolutionBox;
+    private bool h264PreviewStarting;
+    private int phoneStreamWidth = 640;
+    private int phoneStreamHeight = 360;
+    private int virtualPreviewFailures;
+    private int virtualPreviewBlackFrames;
+    private DateTime virtualPreviewDisabledUntil = DateTime.MinValue;
+    private DateTime lastHttpPreviewAttempt = DateTime.MinValue;
+    private DateTime lastH264PreviewFrameAt = DateTime.MinValue;
+    private DateTime h264PreviewDisabledUntil = DateTime.MaxValue;
+
+    public MyCamForm()
+    {
+        LogControl("MyCam control app starting.");
+        Text = "MyCam";
+        StartPosition = FormStartPosition.CenterScreen;
+        MinimumSize = new Size(880, 560);
+        Size = new Size(1040, 690);
+        BackColor = Color.FromArgb(245, 247, 250);
+        Icon = CreateAppIcon();
+
+        BuildUi();
+        BuildTray();
+
+        adbPath = FindAdb();
+        decodeModeBox.SelectedItem = LoadDecodeMode() == "gpu" ? "GPU 실험 모드" : "CPU 안정 모드";
+        UpdateBottomText();
+
+        Shown += async (_, _) =>
+        {
+            await EnsureVirtualCameraInstalledAsync(false);
+            if (autoUsbCheck.Checked)
+            {
+                await ConnectUsbAsync(false);
+            }
+        };
+
+        FormClosing += (_, e) =>
+        {
+            if (allowExit) return;
+            if (e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                HideToTray();
+            }
+        };
+        FormClosed += (_, _) =>
+        {
+            StopH264Preview();
+            DisposePreviewCapture();
+        };
+
+        monitorTimer.Interval = 2500;
+        monitorTimer.Tick += async (_, _) => await MonitorAsync();
+        monitorTimer.Start();
+
+        previewTimer.Interval = 33;
+        previewTimer.Tick += async (_, _) => await RefreshPreviewAsync();
+        previewTimer.Start();
+    }
+
+    private void BuildUi()
+    {
+        var header = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 108,
+            BackColor = Color.White,
+            Padding = new Padding(28, 16, 28, 12),
+        };
+
+        titleLabel.Text = "MyCam";
+        titleLabel.Font = new Font("Segoe UI", 22, FontStyle.Bold);
+        titleLabel.AutoSize = true;
+        titleLabel.Location = new Point(28, 22);
+
+        statusLabel.Text = "준비 중";
+        statusLabel.Font = new Font("Segoe UI", 10);
+        statusLabel.ForeColor = Color.FromArgb(20, 112, 92);
+        statusLabel.AutoSize = true;
+        statusLabel.Location = new Point(31, 63);
+
+        autoUsbCheck.Text = "자동 USB 연결";
+        autoUsbCheck.Checked = true;
+        autoUsbCheck.AutoSize = true;
+        autoUsbCheck.Location = new Point(590, 26);
+
+        usbButton.Text = "USB 연결";
+        usbButton.Size = new Size(92, 32);
+        usbButton.Location = new Point(710, 20);
+        usbButton.Click += async (_, _) => await ConnectUsbAsync(true);
+
+        phoneButton.Text = "폰 앱 실행";
+        phoneButton.Size = new Size(98, 32);
+        phoneButton.Location = new Point(810, 20);
+        phoneButton.Click += async (_, _) => await LaunchPhoneAppAsync();
+
+        cameraButton.Text = "Windows 카메라";
+        cameraButton.Size = new Size(120, 32);
+        cameraButton.Location = new Point(710, 58);
+        cameraButton.Click += (_, _) => OpenWindowsCamera();
+
+        testButton.Text = "카메라 테스트";
+        testButton.Size = new Size(108, 32);
+        testButton.Location = new Point(838, 58);
+        testButton.Click += async (_, _) => await TestVirtualCameraAsync();
+
+        header.Controls.AddRange(new Control[]
+        {
+            titleLabel, statusLabel, autoUsbCheck, usbButton, phoneButton, cameraButton, testButton
+        });
+
+        previewBox.Dock = DockStyle.Fill;
+        previewBox.BackColor = Color.FromArgb(18, 21, 27);
+        previewBox.SizeMode = PictureBoxSizeMode.Zoom;
+        previewBox.MouseClick += async (_, e) => await FocusFromPreviewClickAsync(e);
+
+        previewOverlay.Text = "H.264 Only 모드에서는 이 창의 직접 미리보기가 제한될 수 있습니다.\nWindows/OBS/Zoom에서 MyCam 카메라를 선택해서 확인하세요.";
+        previewOverlay.ForeColor = Color.White;
+        previewOverlay.BackColor = Color.FromArgb(18, 21, 27);
+        previewOverlay.TextAlign = ContentAlignment.MiddleCenter;
+        previewOverlay.Dock = DockStyle.Fill;
+        previewOverlay.Font = new Font("Segoe UI", 12);
+
+        var previewPanel = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Color.FromArgb(18, 21, 27),
+            Padding = new Padding(16, 12, 16, 12),
+        };
+        previewPanel.Controls.Add(previewBox);
+        previewPanel.Controls.Add(previewOverlay);
+        previewOverlay.BringToFront();
+
+        var footer = new Panel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 110,
+            BackColor = Color.White,
+            Padding = new Padding(24, 10, 24, 10),
+        };
+
+        installButton.Text = "드라이버 설치/복구";
+        installButton.Size = new Size(140, 32);
+        installButton.Location = new Point(24, 18);
+        installButton.Click += async (_, _) => await EnsureVirtualCameraInstalledAsync(true);
+
+        decodeModeBox.DropDownStyle = ComboBoxStyle.DropDownList;
+        decodeModeBox.Items.AddRange(new object[] { "CPU 안정 모드", "GPU 실험 모드" });
+        decodeModeBox.Size = new Size(140, 32);
+        decodeModeBox.Location = new Point(176, 19);
+        decodeModeBox.SelectedIndexChanged += (_, _) => SaveDecodeMode();
+
+        zoomOutButton.Text = "줌 -";
+        zoomOutButton.Size = new Size(72, 32);
+        zoomOutButton.Location = new Point(330, 18);
+        zoomOutButton.Click += async (_, _) => await SendControlAsync("/control/zoom?delta=-0.2");
+
+        zoomInButton.Text = "줌 +";
+        zoomInButton.Size = new Size(72, 32);
+        zoomInButton.Location = new Point(410, 18);
+        zoomInButton.Click += async (_, _) => await SendControlAsync("/control/zoom?delta=0.2");
+
+        autoFocusButton.Text = "자동 초점";
+        autoFocusButton.Size = new Size(92, 32);
+        autoFocusButton.Location = new Point(490, 18);
+        autoFocusButton.Click += async (_, _) => await SendControlAsync("/control/autofocus");
+
+        resolutionBox.DropDownStyle = ComboBoxStyle.DropDownList;
+        resolutionBox.Size = new Size(150, 32);
+        resolutionBox.Location = new Point(596, 19);
+        resolutionBox.SelectedIndexChanged += async (_, _) => await ChangePhoneResolutionAsync();
+
+        bottomLabel.AutoSize = false;
+        bottomLabel.TextAlign = ContentAlignment.MiddleLeft;
+        bottomLabel.Location = new Point(24, 60);
+        bottomLabel.Size = new Size(950, 40);
+        bottomLabel.Font = new Font("Segoe UI", 9);
+        bottomLabel.ForeColor = Color.FromArgb(63, 70, 82);
+
+        footer.Controls.AddRange(new Control[] { installButton, decodeModeBox, zoomOutButton, zoomInButton, autoFocusButton, resolutionBox, bottomLabel });
+
+        Controls.Add(previewPanel);
+        Controls.Add(footer);
+        Controls.Add(header);
+    }
+
+    private void BuildTray()
+    {
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("열기", null, (_, _) => RestoreFromTray());
+        menu.Items.Add("USB 연결", null, async (_, _) => await ConnectUsbAsync(true));
+        menu.Items.Add("Windows 카메라 열기", null, (_, _) => OpenWindowsCamera());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("종료", null, (_, _) =>
+        {
+            allowExit = true;
+            trayIcon.Visible = false;
+            Application.Exit();
+        });
+
+        trayIcon.Text = "MyCam";
+        trayIcon.Icon = Icon;
+        trayIcon.ContextMenuStrip = menu;
+        trayIcon.DoubleClick += (_, _) => RestoreFromTray();
+        trayIcon.Visible = true;
+    }
+
+    private async Task MonitorAsync()
+    {
+        adbPath ??= FindAdb();
+        streamOk = await IsStreamHealthyAsync();
+        SetStatus(streamOk ? "준비됨. Windows 앱에서 MyCam을 선택하세요." : "폰 앱 실행 또는 USB 연결을 기다리는 중입니다.", streamOk);
+        if (streamOk)
+        {
+            await RefreshPhoneStatusAsync();
+        }
+        else
+        {
+            UpdateBottomText();
+        }
+
+        if (!streamOk && autoUsbCheck.Checked)
+        {
+            await ConnectUsbAsync(false);
+        }
+    }
+
+    private async Task RefreshPreviewAsync()
+    {
+        await EnsureH264PreviewAsync();
+        if (DateTime.UtcNow - lastH264PreviewFrameAt < TimeSpan.FromMilliseconds(700))
+        {
+            return;
+        }
+
+        if (DateTime.UtcNow - lastHttpPreviewAttempt < TimeSpan.FromMilliseconds(90))
+        {
+            return;
+        }
+
+        lastHttpPreviewAttempt = DateTime.UtcNow;
+
+        try
+        {
+            var bytes = await GetPreviewJpegAsync();
+            using var ms = new MemoryStream(bytes);
+            var image = Image.FromStream(ms);
+            var old = previewBox.Image;
+            previewBox.Image = new Bitmap(image);
+            old?.Dispose();
+            previewOverlay.Visible = false;
+        }
+        catch
+        {
+            previewOverlay.Visible = true;
+        }
+    }
+
+    private bool TryRefreshVirtualCameraPreview()
+    {
+        try
+        {
+            virtualPreviewCapture ??= OpenVirtualPreviewCapture();
+            if (virtualPreviewCapture == null)
+            {
+                return false;
+            }
+
+            if (!virtualPreviewCapture.Read(virtualPreviewFrame) || virtualPreviewFrame.Empty())
+            {
+                virtualPreviewFailures++;
+                if (virtualPreviewFailures >= 15)
+                {
+                    ResetVirtualPreviewCapture();
+                }
+                return false;
+            }
+
+            if (IsProbablyBlackFrame(virtualPreviewFrame))
+            {
+                virtualPreviewBlackFrames++;
+                if (virtualPreviewBlackFrames >= 5)
+                {
+                    virtualPreviewDisabledUntil = DateTime.UtcNow.AddSeconds(5);
+                    ResetVirtualPreviewCapture();
+                }
+                return false;
+            }
+
+            virtualPreviewFailures = 0;
+            virtualPreviewBlackFrames = 0;
+            using var bitmap = BitmapConverter.ToBitmap(virtualPreviewFrame);
+            var old = previewBox.Image;
+            previewBox.Image = new Bitmap(bitmap);
+            old?.Dispose();
+            previewOverlay.Visible = false;
+            return true;
+        }
+        catch
+        {
+            ResetVirtualPreviewCapture();
+            return false;
+        }
+    }
+
+    private CvCapture? OpenVirtualPreviewCapture()
+    {
+        if (DateTime.UtcNow < virtualPreviewDisabledUntil)
+        {
+            return null;
+        }
+
+        var capture = new CvCapture(0, CvApis.DSHOW);
+        if (!capture.IsOpened())
+        {
+            capture.Dispose();
+            return null;
+        }
+
+        capture.Set(CvProps.BufferSize, 1);
+        capture.Set(CvProps.Fps, 30);
+        return capture;
+    }
+
+    private void ResetVirtualPreviewCapture()
+    {
+        virtualPreviewCapture?.Dispose();
+        virtualPreviewCapture = null;
+        virtualPreviewFailures = 0;
+        virtualPreviewBlackFrames = 0;
+    }
+
+    private static bool IsProbablyBlackFrame(CvMat frame)
+    {
+        var mean = Cv2.Mean(frame);
+        var average = (mean.Val0 + mean.Val1 + mean.Val2) / 3.0;
+        return average < 2.0;
+    }
+
+    private void DisposePreviewCapture()
+    {
+        previewTimer.Stop();
+        ResetVirtualPreviewCapture();
+        virtualPreviewFrame.Dispose();
+    }
+
+    private async Task<byte[]> GetPreviewJpegAsync()
+    {
+        try
+        {
+            return await http.GetByteArrayAsync("http://127.0.0.1:8080/snapshot.jpg");
+        }
+        catch
+        {
+            return await http.GetByteArrayAsync("http://127.0.0.1:8080/debug/phone-preview.jpg");
+        }
+    }
+
+    private async Task EnsureH264PreviewAsync()
+    {
+        if (IsH264PreviewRunning()) return;
+        if (h264PreviewStarting || !streamOk) return;
+        if (DateTime.UtcNow < h264PreviewDisabledUntil) return;
+
+        h264PreviewStarting = true;
+        try
+        {
+            ffmpegPath ??= await FindExecutableAsync("ffmpeg.exe");
+            if (ffmpegPath == null)
+            {
+                LogControl("ffmpeg.exe not found.");
+                return;
+            }
+
+            StopH264Preview();
+            h264PreviewCts = new CancellationTokenSource();
+            LogControl($"Starting H.264 preview: ffmpeg={ffmpegPath}, size={phoneStreamWidth}x{phoneStreamHeight}");
+            h264PreviewTask = Task.Run(() => RunH264PreviewLoop(ffmpegPath, phoneStreamWidth, phoneStreamHeight, h264PreviewCts.Token));
+        }
+        catch (Exception error)
+        {
+            LogControl("Failed to start H.264 preview.", error);
+        }
+        finally
+        {
+            h264PreviewStarting = false;
+        }
+    }
+
+    private void RunH264PreviewLoop(string ffmpeg, int width, int height, CancellationToken token)
+    {
+        var frameSize = width * height * 3;
+        var decodedFrames = 0;
+        var startInfo = new ProcessStartInfo(ffmpeg)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        startInfo.ArgumentList.Add("-hide_banner");
+        startInfo.ArgumentList.Add("-loglevel");
+        startInfo.ArgumentList.Add("error");
+        startInfo.ArgumentList.Add("-fflags");
+        startInfo.ArgumentList.Add("nobuffer");
+        startInfo.ArgumentList.Add("-flags");
+        startInfo.ArgumentList.Add("low_delay");
+        startInfo.ArgumentList.Add("-probesize");
+        startInfo.ArgumentList.Add("32");
+        startInfo.ArgumentList.Add("-analyzeduration");
+        startInfo.ArgumentList.Add("0");
+        startInfo.ArgumentList.Add("-f");
+        startInfo.ArgumentList.Add("h264");
+        startInfo.ArgumentList.Add("-i");
+        startInfo.ArgumentList.Add("http://127.0.0.1:8080/h264");
+        startInfo.ArgumentList.Add("-vf");
+        startInfo.ArgumentList.Add($"scale={width}:{height}");
+        startInfo.ArgumentList.Add("-pix_fmt");
+        startInfo.ArgumentList.Add("bgr24");
+        startInfo.ArgumentList.Add("-f");
+        startInfo.ArgumentList.Add("rawvideo");
+        startInfo.ArgumentList.Add("pipe:1");
+
+        var process = new Process { StartInfo = startInfo };
+        try
+        {
+            h264PreviewProcess = process;
+            process.ErrorDataReceived += (_, e) =>
+            {
+                if (!string.IsNullOrWhiteSpace(e.Data))
+                {
+                    LogControl("ffmpeg: " + e.Data);
+                }
+            };
+            process.Start();
+            process.BeginErrorReadLine();
+
+            var buffer = new byte[frameSize];
+            var output = process.StandardOutput.BaseStream;
+            while (!token.IsCancellationRequested)
+            {
+                if (!ReadExactly(output, buffer, frameSize, token)) break;
+                decodedFrames++;
+                var frame = new byte[frameSize];
+                Buffer.BlockCopy(buffer, 0, frame, 0, frameSize);
+
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    BeginInvoke(() =>
+                    {
+                        try
+                        {
+                            using var bitmap = Bgr24ToBitmap(frame, width, height);
+                            var old = previewBox.Image;
+                            previewBox.Image = new Bitmap(bitmap);
+                            old?.Dispose();
+                            previewOverlay.Visible = false;
+                            lastH264PreviewFrameAt = DateTime.UtcNow;
+                        }
+                        catch (Exception error)
+                        {
+                            LogControl("Failed to show H.264 preview frame.", error);
+                        }
+                    });
+                }
+            }
+        }
+        catch (Exception error)
+        {
+            if (!token.IsCancellationRequested)
+            {
+                LogControl("H.264 preview loop failed.", error);
+            }
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested && decodedFrames == 0)
+            {
+                h264PreviewDisabledUntil = DateTime.UtcNow.AddSeconds(10);
+                LogControl("H.264 preview produced no frames. Disabled for 10 seconds.");
+            }
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(true);
+                }
+            }
+            catch
+            {
+            }
+
+            if (ReferenceEquals(h264PreviewProcess, process))
+            {
+                h264PreviewProcess = null;
+            }
+            process.Dispose();
+        }
+    }
+
+    private static bool ReadExactly(Stream stream, byte[] buffer, int length, CancellationToken token)
+    {
+        var offset = 0;
+        while (offset < length && !token.IsCancellationRequested)
+        {
+            var read = stream.Read(buffer, offset, length - offset);
+            if (read <= 0) return false;
+            offset += read;
+        }
+        return offset == length;
+    }
+
+    private static Bitmap Bgr24ToBitmap(byte[] bgr, int width, int height)
+    {
+        var bitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+        var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, bitmap.PixelFormat);
+        try
+        {
+            var rowSize = width * 3;
+            for (var y = 0; y < height; y++)
+            {
+                Marshal.Copy(bgr, y * rowSize, data.Scan0 + y * data.Stride, rowSize);
+            }
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+        return bitmap;
+    }
+
+    private void StopH264Preview()
+    {
+        h264PreviewCts?.Cancel();
+        try
+        {
+            if (IsH264PreviewRunning())
+            {
+                h264PreviewProcess?.Kill(true);
+            }
+        }
+        catch
+        {
+        }
+        h264PreviewProcess?.Dispose();
+        h264PreviewProcess = null;
+        h264PreviewCts?.Dispose();
+        h264PreviewCts = null;
+        h264PreviewTask = null;
+        lastH264PreviewFrameAt = DateTime.MinValue;
+    }
+
+    private bool IsH264PreviewRunning()
+    {
+        try
+        {
+            return h264PreviewProcess is { HasExited: false };
+        }
+        catch
+        {
+            h264PreviewProcess = null;
+            return false;
+        }
+    }
+
+    private async Task<bool> IsStreamHealthyAsync()
+    {
+        try
+        {
+            using var response = await http.GetAsync("http://127.0.0.1:8080/health");
+            return response.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task SendControlAsync(string path)
+    {
+        try
+        {
+            using var response = await http.GetAsync("http://127.0.0.1:8080" + path);
+            SetStatus(response.IsSuccessStatusCode ? "폰 카메라 제어 명령을 보냈습니다." : "폰 카메라 제어 명령이 실패했습니다.", response.IsSuccessStatusCode);
+            if (response.IsSuccessStatusCode)
+            {
+                await RefreshPhoneStatusAsync();
+            }
+        }
+        catch
+        {
+            SetStatus("폰 카메라 제어 연결을 확인하세요.", false);
+        }
+    }
+
+    private async Task FocusFromPreviewClickAsync(MouseEventArgs e)
+    {
+        if (previewBox.Width <= 0 || previewBox.Height <= 0 || previewBox.Image == null) return;
+
+        var imageRect = GetDisplayedImageRectangle();
+        if (!imageRect.Contains(e.Location)) return;
+
+        var x = Math.Clamp((e.X - imageRect.Left) / (double)imageRect.Width, 0.0, 1.0);
+        var y = Math.Clamp((e.Y - imageRect.Top) / (double)imageRect.Height, 0.0, 1.0);
+        var path =
+            "/control/focus?x=" + x.ToString("F4", CultureInfo.InvariantCulture) +
+            "&y=" + y.ToString("F4", CultureInfo.InvariantCulture);
+        await SendControlAsync(path);
+    }
+
+    private async Task ChangePhoneResolutionAsync()
+    {
+        if (updatingResolutionBox || resolutionBox.SelectedItem is not ResolutionOptionItem item) return;
+        await SendControlAsync("/control/resolution?index=" + item.Index.ToString(CultureInfo.InvariantCulture));
+        StopH264Preview();
+        ResetVirtualPreviewCapture();
+    }
+
+    private async Task RefreshPhoneStatusAsync()
+    {
+        try
+        {
+            var json = await http.GetStringAsync("http://127.0.0.1:8080/status");
+            var status = JsonSerializer.Deserialize<PhoneStatus>(json, JsonOptions);
+            if (status == null) return;
+
+            if (phoneStreamWidth != status.Width || phoneStreamHeight != status.Height)
+            {
+                phoneStreamWidth = status.Width;
+                phoneStreamHeight = status.Height;
+                StopH264Preview();
+            }
+
+            UpdateResolutionBox(status);
+            var focus = status.TouchFocusLocked ? "터치 고정" : "자동";
+            var camera = status.FrontCamera ? "전면" : "후면";
+            var mode = status.JpegMjpegEnabled ? "H.264 + JPEG/MJPEG" : "H.264 Only";
+            bottomLabel.Text =
+                $"ADB: {adbPath ?? "찾는 중"}   스트림: {(streamOk ? "연결됨" : "대기")}   " +
+                $"폰: {status.Width}x{status.Height} / {status.ZoomRatio:F2}x / {camera} / 초점 {focus} / {mode}";
+        }
+        catch
+        {
+            UpdateBottomText();
+        }
+    }
+
+    private void UpdateResolutionBox(PhoneStatus status)
+    {
+        updatingResolutionBox = true;
+        try
+        {
+            resolutionBox.BeginUpdate();
+            resolutionBox.Items.Clear();
+            foreach (var resolution in status.Resolutions)
+            {
+                resolutionBox.Items.Add(new ResolutionOptionItem(
+                    resolution.Index,
+                    $"{resolution.Label}"
+                ));
+            }
+            resolutionBox.SelectedIndex = Math.Clamp(status.ResolutionIndex, 0, Math.Max(0, resolutionBox.Items.Count - 1));
+        }
+        finally
+        {
+            resolutionBox.EndUpdate();
+            updatingResolutionBox = false;
+        }
+    }
+
+    private Rectangle GetDisplayedImageRectangle()
+    {
+        if (previewBox.Image == null) return previewBox.ClientRectangle;
+
+        var boxWidth = previewBox.ClientSize.Width;
+        var boxHeight = previewBox.ClientSize.Height;
+        var imageWidth = previewBox.Image.Width;
+        var imageHeight = previewBox.Image.Height;
+        if (boxWidth <= 0 || boxHeight <= 0 || imageWidth <= 0 || imageHeight <= 0)
+        {
+            return previewBox.ClientRectangle;
+        }
+
+        var scale = Math.Min(boxWidth / (double)imageWidth, boxHeight / (double)imageHeight);
+        var width = (int)Math.Round(imageWidth * scale);
+        var height = (int)Math.Round(imageHeight * scale);
+        var left = (boxWidth - width) / 2;
+        var top = (boxHeight - height) / 2;
+        return new Rectangle(left, top, width, height);
+    }
+
+    private async Task ConnectUsbAsync(bool showMessage)
+    {
+        adbPath ??= FindAdb();
+        if (adbPath == null)
+        {
+            if (showMessage) MessageBox.Show(this, "adb.exe를 찾지 못했습니다. Android Studio platform-tools를 설치하세요.", "MyCam");
+            return;
+        }
+
+        var result = await RunProcessAsync(adbPath, "forward tcp:8080 tcp:8080", 6000);
+        var ok = result.ExitCode == 0;
+        SetStatus(ok ? "USB 연결이 완료되었습니다." : "USB 연결에 실패했습니다.", ok);
+        if (showMessage)
+        {
+            MessageBox.Show(this, ok ? "USB 연결이 완료되었습니다." : $"USB 연결에 실패했습니다.\n\n{Shorten(result.Output + result.Error)}", "MyCam");
+        }
+    }
+
+    private async Task LaunchPhoneAppAsync()
+    {
+        adbPath ??= FindAdb();
+        if (adbPath == null)
+        {
+            MessageBox.Show(this, "adb.exe를 찾지 못했습니다.", "MyCam");
+            return;
+        }
+
+        await RunProcessAsync(adbPath, "shell monkey -p com.cnp.mycam 1", 6000);
+        await ConnectUsbAsync(false);
+    }
+
+    private async Task EnsureVirtualCameraInstalledAsync(bool ask)
+    {
+        if (installing) return;
+        Directory.CreateDirectory(InstallDir);
+        var versionPath = Path.Combine(InstallDir, "driver.version");
+        var installed = File.Exists(versionPath) &&
+            File.ReadAllText(versionPath).Trim().Equals(DriverVersion, StringComparison.Ordinal);
+
+        if (installed && !ask) return;
+        if (ask || !installed)
+        {
+            var message = installed
+                ? "MyCam 가상 카메라 드라이버를 다시 설치하시겠습니까?"
+                : "MyCam 가상 카메라가 아직 설치되어 있지 않습니다.\n\n관리자 권한으로 설치하시겠습니까?";
+            if (MessageBox.Show(this, message, "MyCam", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            {
+                return;
+            }
+        }
+
+        installing = true;
+        try
+        {
+            var root = FindComponentRoot();
+            var script = Path.Combine(root, "windows_virtual_camera", "reset_virtual_camera.ps1");
+            if (!File.Exists(script))
+            {
+                MessageBox.Show(this, $"설치 스크립트를 찾지 못했습니다.\n\n{script}", "MyCam");
+                return;
+            }
+
+            var args = $"-ExecutionPolicy Bypass -File \"{script}\"";
+            var startInfo = new ProcessStartInfo("powershell", args)
+            {
+                Verb = "runas",
+                UseShellExecute = true,
+                WorkingDirectory = root,
+            };
+            using var process = Process.Start(startInfo);
+            if (process != null)
+            {
+                await process.WaitForExitAsync();
+            }
+
+            File.WriteAllText(versionPath, DriverVersion, Encoding.UTF8);
+            MessageBox.Show(this, "MyCam 가상 카메라 설치/복구가 완료되었습니다.", "MyCam");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "드라이버 설치 중 오류가 발생했습니다.\n\n" + ex.Message, "MyCam");
+        }
+        finally
+        {
+            installing = false;
+        }
+    }
+
+    private async Task TestVirtualCameraAsync()
+    {
+        var ffmpeg = await FindExecutableAsync("ffmpeg.exe");
+        if (ffmpeg == null)
+        {
+            MessageBox.Show(this, "ffmpeg를 찾을 수 없습니다.\n\nwinget install Gyan.FFmpeg 명령으로 설치한 뒤 다시 시도하세요.", "MyCam");
+            return;
+        }
+
+        var result = await RunProcessAsync(ffmpeg, "-hide_banner -f dshow -list_devices true -i dummy", 8000);
+        if (!result.Output.Contains("MyCam", StringComparison.OrdinalIgnoreCase) &&
+            !result.Error.Contains("MyCam", StringComparison.OrdinalIgnoreCase))
+        {
+            MessageBox.Show(this, "MyCam 가상 카메라 장치를 찾지 못했습니다.", "MyCam");
+            return;
+        }
+
+        MessageBox.Show(this, "MyCam 가상 카메라 장치가 Windows에 등록되어 있습니다.", "MyCam");
+    }
+
+    private void SaveDecodeMode()
+    {
+        Directory.CreateDirectory(InstallDir);
+        var mode = decodeModeBox.SelectedItem?.ToString()?.Contains("GPU") == true ? "gpu" : "cpu";
+        File.WriteAllText(Path.Combine(InstallDir, "decode_mode.txt"), mode, Encoding.UTF8);
+        UpdateBottomText();
+        SetStatus(mode == "gpu" ? "GPU 실험 모드가 선택되었습니다. 미리보기를 다시 열어 적용하세요." : "CPU 안정 모드가 선택되었습니다.", true);
+    }
+
+    private static string LoadDecodeMode()
+    {
+        try
+        {
+            var path = Path.Combine(InstallDir, "decode_mode.txt");
+            return File.Exists(path) && File.ReadAllText(path).Contains("gpu", StringComparison.OrdinalIgnoreCase) ? "gpu" : "cpu";
+        }
+        catch
+        {
+            return "cpu";
+        }
+    }
+
+    private void OpenWindowsCamera()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("microsoft.windows.camera:") { UseShellExecute = true });
+        }
+        catch
+        {
+            MessageBox.Show(this, "Windows 카메라 앱을 열 수 없습니다.", "MyCam");
+        }
+    }
+
+    private void SetStatus(string text, bool ok)
+    {
+        statusLabel.Text = text;
+        statusLabel.ForeColor = ok ? Color.FromArgb(20, 112, 92) : Color.FromArgb(172, 92, 20);
+    }
+
+    private void UpdateBottomText()
+    {
+        var mode = LoadDecodeMode() == "gpu" ? "GPU 실험 모드" : "CPU 안정 모드";
+        bottomLabel.Text = $"ADB: {adbPath ?? "찾지 못함"}    스트림: {(streamOk ? "연결됨" : "대기 중")}    디코딩: {mode}";
+    }
+
+    private void HideToTray()
+    {
+        Hide();
+        trayIcon.ShowBalloonTip(1200, "MyCam", "트레이에서 계속 실행 중입니다.", ToolTipIcon.Info);
+    }
+
+    private void RestoreFromTray()
+    {
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    private static string? FindAdb()
+    {
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var candidates = new[]
+        {
+            Path.Combine(local, "Android", "Sdk", "platform-tools", "adb.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Android", "android-sdk", "platform-tools", "adb.exe"),
+        };
+
+        foreach (var candidate in candidates)
+        {
+            if (File.Exists(candidate)) return candidate;
+        }
+
+        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var dir in path.Split(Path.PathSeparator))
+        {
+            try
+            {
+                var candidate = Path.Combine(dir.Trim(), "adb.exe");
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch
+            {
+            }
+        }
+        return null;
+    }
+
+    private static string FindComponentRoot()
+    {
+        var current = new DirectoryInfo(AppContext.BaseDirectory);
+        while (current != null)
+        {
+            if (Directory.Exists(Path.Combine(current.FullName, "windows_virtual_camera")))
+            {
+                return current.FullName;
+            }
+            if (Directory.Exists(Path.Combine(current.FullName, "..", "windows_virtual_camera")))
+            {
+                return Path.GetFullPath(Path.Combine(current.FullName, ".."));
+            }
+            current = current.Parent;
+        }
+        return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", ".."));
+    }
+
+    private static async Task<string?> FindExecutableAsync(string name)
+    {
+        var local = Path.Combine(AppContext.BaseDirectory, name);
+        if (File.Exists(local)) return local;
+
+        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var dir in path.Split(Path.PathSeparator))
+        {
+            try
+            {
+                var candidate = Path.Combine(dir.Trim(), name);
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch
+            {
+            }
+        }
+
+        var where = await RunProcessAsync("where", name, 3000);
+        var first = (where.Output + where.Error)
+            .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(File.Exists);
+        return first;
+    }
+
+    private static async Task<ProcessResult> RunProcessAsync(string fileName, string arguments, int timeoutMs)
+    {
+        var output = new StringBuilder();
+        var error = new StringBuilder();
+        using var process = new Process();
+        process.StartInfo = new ProcessStartInfo(fileName, arguments)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        process.OutputDataReceived += (_, e) => { if (e.Data != null) output.AppendLine(e.Data); };
+        process.ErrorDataReceived += (_, e) => { if (e.Data != null) error.AppendLine(e.Data); };
+        process.Start();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        using var cts = new CancellationTokenSource(timeoutMs);
+        try
+        {
+            await process.WaitForExitAsync(cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(true); } catch { }
+        }
+
+        return new ProcessResult(process.HasExited ? process.ExitCode : -1, output.ToString(), error.ToString());
+    }
+
+    private static string Shorten(string text)
+    {
+        text = text.Trim();
+        return text.Length <= 1200 ? text : text[..1200] + "\n...";
+    }
+
+    private static void LogControl(string message, Exception? error = null)
+    {
+        try
+        {
+            Directory.CreateDirectory(InstallDir);
+            var line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) +
+                " " + message;
+            if (error != null)
+            {
+                line += Environment.NewLine + error;
+            }
+            File.AppendAllText(ControlLogPath, line + Environment.NewLine, Encoding.UTF8);
+        }
+        catch
+        {
+        }
+    }
+
+    private static Icon CreateAppIcon()
+    {
+        using var bitmap = new Bitmap(64, 64);
+        using var g = Graphics.FromImage(bitmap);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using var bg = new LinearGradientBrush(new Rectangle(0, 0, 64, 64), Color.FromArgb(0, 198, 220), Color.FromArgb(0, 218, 130), 45);
+        g.FillRoundedRectangle(bg, new Rectangle(4, 4, 56, 56), 14);
+        using var pen = new Pen(Color.FromArgb(20, 82, 120), 4);
+        using var white = new SolidBrush(Color.White);
+        using var dark = new SolidBrush(Color.FromArgb(20, 82, 120));
+        g.FillRoundedRectangle(white, new Rectangle(15, 14, 23, 36), 5);
+        g.DrawRoundedRectangle(pen, new Rectangle(15, 14, 23, 36), 5);
+        g.FillEllipse(white, 31, 21, 22, 22);
+        g.DrawEllipse(pen, 31, 21, 22, 22);
+        g.FillEllipse(dark, 38, 28, 8, 8);
+        return Icon.FromHandle(bitmap.GetHicon());
+    }
+
+    private readonly record struct ProcessResult(int ExitCode, string Output, string Error);
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+}
+
+internal sealed class PhoneStatus
+{
+    public double ZoomRatio { get; set; }
+    public double MinZoomRatio { get; set; }
+    public double MaxZoomRatio { get; set; }
+    public int ResolutionIndex { get; set; }
+    public string ResolutionLabel { get; set; } = "";
+    public int Width { get; set; }
+    public int Height { get; set; }
+    public bool Portrait { get; set; }
+    public bool FrontCamera { get; set; }
+    public bool JpegMjpegEnabled { get; set; }
+    public bool TouchFocusLocked { get; set; }
+    public List<PhoneResolution> Resolutions { get; set; } = [];
+}
+
+internal sealed class PhoneResolution
+{
+    public int Index { get; set; }
+    public string Label { get; set; } = "";
+    public int Width { get; set; }
+    public int Height { get; set; }
+    public int BitRate { get; set; }
+}
+
+internal sealed class ResolutionOptionItem(int index, string label)
+{
+    public int Index { get; } = index;
+    public override string ToString() => label;
+}
+
+internal static class GraphicsExtensions
+{
+    public static void FillRoundedRectangle(this Graphics graphics, Brush brush, Rectangle bounds, int radius)
+    {
+        using var path = Rounded(bounds, radius);
+        graphics.FillPath(brush, path);
+    }
+
+    public static void DrawRoundedRectangle(this Graphics graphics, Pen pen, Rectangle bounds, int radius)
+    {
+        using var path = Rounded(bounds, radius);
+        graphics.DrawPath(pen, path);
+    }
+
+    private static GraphicsPath Rounded(Rectangle bounds, int radius)
+    {
+        var diameter = radius * 2;
+        var path = new GraphicsPath();
+        path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
+        path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 90);
+        path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0, 90);
+        path.AddArc(bounds.Left, bounds.Bottom - diameter, diameter, diameter, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+}
