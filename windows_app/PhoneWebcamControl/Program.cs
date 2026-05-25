@@ -347,6 +347,13 @@ internal sealed class MyCamForm : Form
             virtualPreviewFailures = 0;
             virtualPreviewBlackFrames = 0;
             using var bitmap = BitmapConverter.ToBitmap(virtualPreviewFrame);
+            if (!IsExpectedPreviewAspect(bitmap.Width, bitmap.Height))
+            {
+                virtualPreviewDisabledUntil = DateTime.UtcNow.AddSeconds(5);
+                ResetVirtualPreviewCapture();
+                LogControl($"Virtual preview aspect mismatch: {bitmap.Width}x{bitmap.Height}, expected={phoneStreamWidth}x{phoneStreamHeight}. Falling back to phone preview.");
+                return false;
+            }
             var old = previewBox.Image;
             previewBox.Image = new Bitmap(bitmap);
             old?.Dispose();
@@ -392,6 +399,18 @@ internal sealed class MyCamForm : Form
         var mean = Cv2.Mean(frame);
         var average = (mean.Val0 + mean.Val1 + mean.Val2) / 3.0;
         return average < 2.0;
+    }
+
+    private bool IsExpectedPreviewAspect(int width, int height)
+    {
+        if (width <= 0 || height <= 0 || phoneStreamWidth <= 0 || phoneStreamHeight <= 0)
+        {
+            return true;
+        }
+
+        var actual = width / (double)height;
+        var expected = phoneStreamWidth / (double)phoneStreamHeight;
+        return Math.Abs(actual - expected) <= 0.05;
     }
 
     private void DisposePreviewCapture()
