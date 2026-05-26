@@ -1475,6 +1475,7 @@ public:
     STDMETHODIMP RequestSample(IUnknown* token) override {
         if (isShutdown_) return MF_E_SHUTDOWN;
         if (!isRunning_) return MF_E_INVALIDREQUEST;
+        PaceFrame();
 
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> buffer;
