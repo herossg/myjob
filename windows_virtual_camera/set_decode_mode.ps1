@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet("cpu", "gpu", "gpu-direct")]
     [string]$Mode = "cpu"
 )

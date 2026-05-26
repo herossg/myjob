@@ -57,6 +57,8 @@ internal sealed class MyCamForm : Form
     private readonly NotifyIcon trayIcon = new();
     private readonly HttpClient http = new() { Timeout = TimeSpan.FromMilliseconds(800) };
     private readonly CvMat virtualPreviewFrame = new();
+    private readonly string[] decodeModeValues = { "cpu", "gpu", "gpu-direct" };
+    private readonly string[] decodeModeLabels = { "CPU 안정 모드", "GPU 안정 모드", "GPU Direct 실험" };
 
     private string? adbPath;
     private CvCapture? virtualPreviewCapture;
@@ -87,6 +89,7 @@ internal sealed class MyCamForm : Form
 
         adbPath = FindAdb();
         decodeModeBox.SelectedItem = LoadDecodeMode() == "gpu" ? "GPU 실험 모드" : "CPU 안정 모드";
+        SetDecodeModeSelection(LoadDecodeMode());
         UpdateBottomText();
 
         Shown += async (_, _) =>
@@ -210,7 +213,9 @@ internal sealed class MyCamForm : Form
 
         decodeModeBox.DropDownStyle = ComboBoxStyle.DropDownList;
         decodeModeBox.Items.AddRange(new object[] { "CPU 안정 모드", "GPU 실험 모드" });
-        decodeModeBox.Size = new Size(140, 32);
+        decodeModeBox.Items.Clear();
+        decodeModeBox.Items.AddRange(decodeModeLabels.Cast<object>().ToArray());
+        decodeModeBox.Size = new Size(150, 32);
         decodeModeBox.Location = new Point(176, 19);
         decodeModeBox.SelectedIndexChanged += (_, _) => SaveDecodeMode();
 
@@ -685,7 +690,13 @@ internal sealed class MyCamForm : Form
     private void SaveDecodeMode()
     {
         Directory.CreateDirectory(InstallDir);
-        var mode = decodeModeBox.SelectedItem?.ToString()?.Contains("GPU") == true ? "gpu" : "cpu";
+        var selectedIndex = decodeModeBox.SelectedIndex;
+        if (selectedIndex < 0 || selectedIndex >= decodeModeValues.Length)
+        {
+            selectedIndex = 0;
+        }
+
+        var mode = decodeModeValues[selectedIndex];
         File.WriteAllText(Path.Combine(InstallDir, "decode_mode.txt"), mode, Encoding.UTF8);
         UpdateBottomText();
         SetStatus(mode == "gpu" ? "GPU 실험 모드가 선택되었습니다. 미리보기를 다시 열어 적용하세요." : "CPU 안정 모드가 선택되었습니다.", true);
@@ -696,12 +707,35 @@ internal sealed class MyCamForm : Form
         try
         {
             var path = Path.Combine(InstallDir, "decode_mode.txt");
-            return File.Exists(path) && File.ReadAllText(path).Contains("gpu", StringComparison.OrdinalIgnoreCase) ? "gpu" : "cpu";
+            if (!File.Exists(path))
+            {
+                return "cpu";
+            }
+
+            var mode = File.ReadAllText(path).Trim().ToLowerInvariant();
+            return mode switch
+            {
+                "gpu" => "gpu",
+                "gpu-direct" => "gpu-direct",
+                _ => "cpu",
+            };
         }
         catch
         {
             return "cpu";
         }
+    }
+
+    private void SetDecodeModeSelection(string mode)
+    {
+        var index = Array.IndexOf(decodeModeValues, mode);
+        decodeModeBox.SelectedIndex = index >= 0 ? index : 0;
+    }
+
+    private string DecodeModeLabel(string mode)
+    {
+        var index = Array.IndexOf(decodeModeValues, mode);
+        return decodeModeLabels[index >= 0 ? index : 0];
     }
 
     private void OpenWindowsCamera()
@@ -724,7 +758,7 @@ internal sealed class MyCamForm : Form
 
     private void UpdateBottomText()
     {
-        var mode = LoadDecodeMode() == "gpu" ? "GPU 실험 모드" : "CPU 안정 모드";
+        var mode = DecodeModeLabel(LoadDecodeMode());
         bottomLabel.Text = $"ADB: {adbPath ?? "찾지 못함"}    스트림: {(streamOk ? "연결됨" : "대기 중")}    디코딩: {mode}";
     }
 
