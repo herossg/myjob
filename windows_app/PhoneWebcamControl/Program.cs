@@ -26,7 +26,7 @@ internal static class Program
 
 internal sealed class MyCamForm : Form
 {
-    private const string DriverVersion = "mycam-2026-05-25-9";
+    private const string DriverVersion = "mycam-2026-05-27-lowlatency-1";
     private static readonly string InstallDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "PhoneWebcam");
@@ -57,11 +57,16 @@ internal sealed class MyCamForm : Form
     private readonly NotifyIcon trayIcon = new();
     private readonly HttpClient http = new() { Timeout = TimeSpan.FromMilliseconds(800) };
     private readonly CvMat virtualPreviewFrame = new();
+    private readonly object directPreviewLock = new();
     private readonly string[] decodeModeValues = { "cpu", "gpu", "gpu-direct" };
     private readonly string[] decodeModeLabels = { "CPU 안정 모드", "GPU 안정 모드", "GPU Direct 실험" };
 
     private string? adbPath;
     private CvCapture? virtualPreviewCapture;
+    private CancellationTokenSource? directPreviewCancel;
+    private Task? directPreviewTask;
+    private Bitmap? directPreviewBitmap;
+    private DateTime directPreviewAt = DateTime.MinValue;
     private bool streamOk;
     private bool installing;
     private bool allowExit;
@@ -89,9 +94,11 @@ internal sealed class MyCamForm : Form
 
         BuildUi();
         BuildTray();
+        Environment.SetEnvironmentVariable(
+            "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+            "fflags;nobuffer|flags;low_delay|probesize;32|analyzeduration;0");
 
         adbPath = FindAdb();
-        decodeModeBox.SelectedItem = LoadDecodeMode() == "gpu" ? "GPU 실험 모드" : "CPU 안정 모드";
         SetDecodeModeSelection(LoadDecodeMode());
         UpdateBottomText();
 
@@ -125,6 +132,7 @@ internal sealed class MyCamForm : Form
         previewTimer.Interval = 33;
         previewTimer.Tick += async (_, _) => await RefreshPreviewAsync();
         previewTimer.Start();
+        StartDirectPreviewWorker();
     }
 
     private void BuildUi()
@@ -215,8 +223,6 @@ internal sealed class MyCamForm : Form
         installButton.Click += async (_, _) => await EnsureVirtualCameraInstalledAsync(true);
 
         decodeModeBox.DropDownStyle = ComboBoxStyle.DropDownList;
-        decodeModeBox.Items.AddRange(new object[] { "CPU 안정 모드", "GPU 실험 모드" });
-        decodeModeBox.Items.Clear();
         decodeModeBox.Items.AddRange(decodeModeLabels.Cast<object>().ToArray());
         decodeModeBox.Size = new Size(150, 32);
         decodeModeBox.Location = new Point(176, 19);
@@ -360,6 +366,11 @@ internal sealed class MyCamForm : Form
 
     private async Task RefreshPreviewAsync()
     {
+        if (TryRefreshDirectH264Preview())
+        {
+            return;
+        }
+
         if (TryRefreshVirtualCameraPreview())
         {
             return;
@@ -442,6 +453,100 @@ internal sealed class MyCamForm : Form
         }
     }
 
+    private bool TryRefreshDirectH264Preview()
+    {
+        Bitmap? bitmap = null;
+        lock (directPreviewLock)
+        {
+            if (directPreviewBitmap == null ||
+                DateTime.UtcNow - directPreviewAt > TimeSpan.FromMilliseconds(450))
+            {
+                return false;
+            }
+            bitmap = new Bitmap(directPreviewBitmap);
+        }
+
+        if (!IsExpectedPreviewAspect(bitmap.Width, bitmap.Height))
+        {
+            bitmap.Dispose();
+            return false;
+        }
+
+        var old = previewBox.Image;
+        previewBox.Image = bitmap;
+        old?.Dispose();
+        previewOverlay.Visible = false;
+        return true;
+    }
+
+    private void StartDirectPreviewWorker()
+    {
+        if (directPreviewTask != null) return;
+        directPreviewCancel = new CancellationTokenSource();
+        var token = directPreviewCancel.Token;
+        directPreviewTask = Task.Run(() => DirectPreviewLoop(token), token);
+    }
+
+    private void DirectPreviewLoop(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                using var capture = new CvCapture("http://127.0.0.1:8080/h264", CvApis.FFMPEG);
+                if (!capture.IsOpened())
+                {
+                    SleepForPreviewRetry(token);
+                    continue;
+                }
+
+                capture.Set(CvProps.BufferSize, 1);
+                capture.Set(CvProps.Fps, 30);
+                capture.Set(CvProps.FrameWidth, phoneStreamWidth);
+                capture.Set(CvProps.FrameHeight, phoneStreamHeight);
+
+                using var frame = new CvMat();
+                var failures = 0;
+                while (!token.IsCancellationRequested)
+                {
+                    if (!capture.Read(frame) || frame.Empty())
+                    {
+                        if (++failures >= 15) break;
+                        Thread.Sleep(5);
+                        continue;
+                    }
+
+                    failures = 0;
+                    using var converted = BitmapConverter.ToBitmap(frame);
+                    var latest = new Bitmap(converted);
+                    lock (directPreviewLock)
+                    {
+                        var old = directPreviewBitmap;
+                        directPreviewBitmap = latest;
+                        directPreviewAt = DateTime.UtcNow;
+                        old?.Dispose();
+                    }
+                }
+            }
+            catch
+            {
+                SleepForPreviewRetry(token);
+            }
+        }
+    }
+
+    private static void SleepForPreviewRetry(CancellationToken token)
+    {
+        try
+        {
+            Task.Delay(250, token).Wait(token);
+        }
+        catch
+        {
+            // Ignore cancellation and retry sleep interruptions.
+        }
+    }
+
     private CvCapture? OpenVirtualPreviewCapture()
     {
         if (DateTime.UtcNow < virtualPreviewDisabledUntil)
@@ -493,6 +598,19 @@ internal sealed class MyCamForm : Form
     private void DisposePreviewCapture()
     {
         previewTimer.Stop();
+        directPreviewCancel?.Cancel();
+        try
+        {
+            directPreviewTask?.Wait(300);
+        }
+        catch
+        {
+        }
+        lock (directPreviewLock)
+        {
+            directPreviewBitmap?.Dispose();
+            directPreviewBitmap = null;
+        }
         ResetVirtualPreviewCapture();
         virtualPreviewFrame.Dispose();
     }
@@ -753,7 +871,7 @@ internal sealed class MyCamForm : Form
         var mode = decodeModeValues[selectedIndex];
         File.WriteAllText(Path.Combine(InstallDir, "decode_mode.txt"), mode, Encoding.UTF8);
         UpdateBottomText();
-        SetStatus(mode == "gpu" ? "GPU 실험 모드가 선택되었습니다. 미리보기를 다시 열어 적용하세요." : "CPU 안정 모드가 선택되었습니다.", true);
+        SetStatus($"{DecodeModeLabel(mode)}가 선택되었습니다. 미리보기를 다시 열어 적용하세요.", true);
     }
 
     private static string LoadDecodeMode()

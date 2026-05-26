@@ -488,6 +488,7 @@ class MainActivity : ComponentActivity() {
     private fun startCamera() {
         if (isDestroying) return
         val streamResolution = currentStreamResolution
+        val cpuPreviewResolution = camera2CpuPreviewResolution(streamResolution)
         ++cameraGeneration
         server.disconnectH264Clients()
         resetEncoderOnAnalyzerThread()
@@ -519,9 +520,21 @@ class MainActivity : ComponentActivity() {
                 width = streamResolution.width,
                 height = streamResolution.height,
                 bitRate = streamResolution.bitRate,
+                previewWidth = cpuPreviewResolution.width,
+                previewHeight = cpuPreviewResolution.height,
                 initialZoomRatio = selectedZoomRatio,
             )
         }
+    }
+
+    private fun camera2CpuPreviewResolution(streamResolution: StreamResolution): StreamResolution {
+        if (jpegMjpegEnabled) return streamResolution
+
+        val previewWidth = streamResolution.width.coerceAtMost(640)
+        val previewHeight = ((previewWidth * streamResolution.height) / streamResolution.width)
+            .coerceAtLeast(2)
+            .let { if (it % 2 == 0) it else it - 1 }
+        return StreamResolution("preview", previewWidth, previewHeight, streamResolution.bitRate)
     }
 
     private fun handleCamera2Image(image: Image) {
@@ -692,7 +705,12 @@ class MainActivity : ComponentActivity() {
 
             val bitmap = BitmapFactory.decodeByteArray(rawJpeg.toByteArray(), 0, rawJpeg.size())
                 ?: return
-            val normalized = normalizeJpegBitmap(bitmap, image.imageInfo.rotationDegrees, currentStreamResolution)
+            val normalized = normalizeJpegBitmap(
+                bitmap,
+                image.imageInfo.rotationDegrees,
+                currentStreamResolution,
+                scaleToStream = false,
+            )
             val previewJpeg = ByteArrayOutputStream()
             normalized.compress(Bitmap.CompressFormat.JPEG, 85, previewJpeg)
             phonePreviewFrameStore.update(previewJpeg.toByteArray())
@@ -718,7 +736,12 @@ class MainActivity : ComponentActivity() {
 
             val bitmap = BitmapFactory.decodeByteArray(rawJpeg.toByteArray(), 0, rawJpeg.size())
                 ?: return
-            val normalized = normalizeJpegBitmap(bitmap, rotationDegrees, currentStreamResolution)
+            val normalized = normalizeJpegBitmap(
+                bitmap,
+                rotationDegrees,
+                currentStreamResolution,
+                scaleToStream = false,
+            )
             val previewJpeg = ByteArrayOutputStream()
             normalized.compress(Bitmap.CompressFormat.JPEG, 85, previewJpeg)
             phonePreviewFrameStore.update(previewJpeg.toByteArray())
@@ -737,6 +760,7 @@ class MainActivity : ComponentActivity() {
         source: Bitmap,
         rotationDegrees: Int,
         resolution: StreamResolution,
+        scaleToStream: Boolean = true,
     ): Bitmap {
         val rotated = if (rotationDegrees == 0) {
             source
@@ -764,10 +788,22 @@ class MainActivity : ComponentActivity() {
         val cropped = Bitmap.createBitmap(rotated, cropLeft, cropTop, cropWidth, cropHeight)
         if (rotated !== source && rotated !== cropped) rotated.recycle()
 
-        val outputWidth = if (portrait) resolution.height else resolution.width
-        val outputHeight = if (portrait) resolution.width else resolution.height
+        val outputWidth = if (scaleToStream) {
+            if (portrait) resolution.height else resolution.width
+        } else {
+            cropWidth
+        }
+        val outputHeight = if (scaleToStream) {
+            if (portrait) resolution.width else resolution.height
+        } else {
+            cropHeight
+        }
+        if (cropped.width == outputWidth && cropped.height == outputHeight) {
+            return cropped
+        }
+
         val scaled = Bitmap.createScaledBitmap(cropped, outputWidth, outputHeight, true)
-        if (cropped !== scaled) cropped.recycle()
+        cropped.recycle()
         return scaled
     }
 

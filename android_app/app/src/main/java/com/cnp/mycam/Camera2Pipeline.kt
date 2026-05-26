@@ -53,7 +53,15 @@ class Camera2Pipeline(
     private var currentHeight = 0
 
     @SuppressLint("MissingPermission")
-    fun start(useFrontCamera: Boolean, width: Int, height: Int, bitRate: Int, initialZoomRatio: Float) {
+    fun start(
+        useFrontCamera: Boolean,
+        width: Int,
+        height: Int,
+        bitRate: Int,
+        previewWidth: Int,
+        previewHeight: Int,
+        initialZoomRatio: Float,
+    ) {
         stop()
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             onError(SecurityException("카메라 권한이 없습니다."))
@@ -79,7 +87,7 @@ class Camera2Pipeline(
             zoomRatio = zoomRatio.coerceIn(1f, maxZoomRatio)
 
             encoder = SurfaceH264Encoder(width, height, streamFps, bitRate, chunkStore).also { it.start() }
-            imageReader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 2).also { reader ->
+            imageReader = ImageReader.newInstance(previewWidth, previewHeight, ImageFormat.YUV_420_888, 1).also { reader ->
                 reader.setOnImageAvailableListener({ availableReader ->
                     val image = availableReader.acquireLatestImage() ?: return@setOnImageAvailableListener
                     try {

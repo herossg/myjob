@@ -249,6 +249,7 @@ class MjpegServer(
     }
 
     private fun streamH264(socket: Socket) {
+        socket.tcpNoDelay = true
         val out = BufferedOutputStream(socket.getOutputStream())
         val subscription = h264ChunkStore.openSubscription()
         try {
@@ -277,6 +278,7 @@ class MjpegServer(
     }
 
     private fun streamH264Frames(socket: Socket) {
+        socket.tcpNoDelay = true
         val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
         val subscription = h264ChunkStore.openSubscription()
         try {
