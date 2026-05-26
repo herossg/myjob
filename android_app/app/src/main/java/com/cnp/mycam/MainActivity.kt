@@ -10,6 +10,7 @@ import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.media.Image
 import android.os.Bundle
 import android.util.Log
 import android.view.GestureDetector
@@ -25,12 +26,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.core.Camera
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
-import androidx.camera.core.MeteringPointFactory
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceRequest
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -65,6 +62,7 @@ class MainActivity : ComponentActivity() {
         phonePreviewFrameStore = phonePreviewFrameStore,
         h264ChunkStore = h264ChunkStore,
         onH264ClientConnected = {
+            camera2Pipeline?.requestKeyFrame()
             surfaceH264Encoder?.requestKeyFrame()
             h264Encoder?.requestKeyFrame()
         },
@@ -84,7 +82,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var phonePreviewImage: ImageView
     private lateinit var focusRing: TextView
     private lateinit var gestureDetector: GestureDetector
-    private var camera: Camera? = null
+    private var camera2Pipeline: Camera2Pipeline? = null
     private var preview: Preview? = null
     private var analysis: ImageAnalysis? = null
     private var h264Encoder: H264Encoder? = null
@@ -95,6 +93,8 @@ class MainActivity : ComponentActivity() {
     private var useFrontCamera = false
     private var jpegMjpegEnabled = false
     private var selectedZoomRatio = 1f
+    private var minZoomRatio = 1f
+    private var maxZoomRatio = 1f
     private var touchFocusLocked = false
     private var encoderWidth = 0
     private var encoderHeight = 0
@@ -145,11 +145,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         isDestroying = true
         super.onDestroy()
-        try {
-            ProcessCameraProvider.getInstance(this).get().unbindAll()
-        } catch (error: Throwable) {
-            Log.w(logTag, "Camera unbind on destroy failed", error)
-        }
+        stopCamera2Pipeline()
         server.stop()
         h264Encoder?.stop()
         h264Encoder = null
@@ -422,17 +418,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun restartCameraForFixedOrientation() {
-        ProcessCameraProvider.getInstance(this).addListener({
-            try {
-                ProcessCameraProvider.getInstance(this).get().unbindAll()
-            } catch (error: Throwable) {
-                Log.w(logTag, "Camera unbind before orientation change failed", error)
-            }
-            applyRequestedOrientation()
-            previewView.postDelayed({
-                restartCamera(delayMs = 350L)
-            }, 450L)
-        }, ContextCompat.getMainExecutor(this))
+        stopCamera2Pipeline()
+        applyRequestedOrientation()
+        previewView.postDelayed({
+            restartCamera(delayMs = 350L)
+        }, 450L)
     }
 
     private fun applyRequestedOrientation() {
@@ -445,17 +435,13 @@ class MainActivity : ComponentActivity() {
 
     private fun changeZoomByDrag(distanceY: Float) {
         val height = previewView.height.takeIf { it > 0 } ?: return
-        val zoomState = camera?.cameraInfo?.zoomState?.value ?: return
-        val zoomRange = zoomState.maxZoomRatio - zoomState.minZoomRatio
+        val zoomRange = maxZoomRatio - minZoomRatio
         val delta = (distanceY / height) * zoomRange * 1.8f
         changeZoom(delta)
     }
 
     private fun changeZoom(delta: Float) {
-        val zoomState = camera?.cameraInfo?.zoomState?.value
-        val minZoom = zoomState?.minZoomRatio ?: 1f
-        val maxZoom = zoomState?.maxZoomRatio ?: selectedZoomRatio.coerceAtLeast(1f)
-        selectedZoomRatio = (selectedZoomRatio + delta).coerceIn(minZoom, maxZoom)
+        selectedZoomRatio = (selectedZoomRatio + delta).coerceIn(minZoomRatio, maxZoomRatio)
         applyZoom()
     }
 
@@ -487,86 +473,67 @@ class MainActivity : ComponentActivity() {
         val generation = ++cameraGeneration
         server.disconnectH264Clients()
         phonePreviewImage.setImageDrawable(null)
+        stopCamera2Pipeline()
 
-        ProcessCameraProvider.getInstance(this).addListener({
-            try {
-                ProcessCameraProvider.getInstance(this).get().unbindAll()
-            } catch (error: Throwable) {
-                Log.w(logTag, "Camera unbind before restart failed", error)
-            }
-
-            previewView.postDelayed({
-                if (generation != cameraGeneration) return@postDelayed
-                resetEncoderOnAnalyzerThread()
-                stopSurfaceEncoder()
-                lastPhonePreviewAtNs = 0L
-                lastJpegAtNs = 0L
-                startCamera()
-            }, delayMs)
-        }, ContextCompat.getMainExecutor(this))
+        previewView.postDelayed({
+            if (generation != cameraGeneration) return@postDelayed
+            resetEncoderOnAnalyzerThread()
+            stopSurfaceEncoder()
+            lastPhonePreviewAtNs = 0L
+            lastJpegAtNs = 0L
+            startCamera()
+        }, delayMs)
     }
 
     private fun startCamera() {
         if (isDestroying) return
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
-
-        cameraProviderFuture.addListener({
-            if (isDestroying) return@addListener
-            val generation = ++cameraGeneration
-            val cameraProvider = cameraProviderFuture.get()
-            val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
-            lastRotation = rotation
-            val streamResolution = currentStreamResolution
-            val analysisResolution = streamResolution
-
-            server.disconnectH264Clients()
-            resetEncoderOnAnalyzerThread()
-
-            val previewUseCase = Preview.Builder()
-                .setTargetResolution(android.util.Size(streamResolution.width, streamResolution.height))
-                .setTargetRotation(rotation)
-                .build()
-                .also { it.setSurfaceProvider { request -> provideEncoderSurface(request, streamResolution, generation) } }
-
-            val analysisUseCase = ImageAnalysis.Builder()
-                .setTargetResolution(android.util.Size(analysisResolution.width, analysisResolution.height))
-                .setTargetRotation(rotation)
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
-                .also { useCase ->
-                    useCase.setAnalyzer(cameraExecutor) { image ->
-                        try {
-                            val now = System.nanoTime()
-                            if (now - lastPhonePreviewAtNs >= phonePreviewFrameIntervalNs) {
-                                updatePhonePreview(image)
-                                lastPhonePreviewAtNs = now
-                            }
-                            if (jpegMjpegEnabled && now - lastJpegAtNs >= jpegFrameIntervalNs) {
-                                updateJpegFrame(image)
-                                lastJpegAtNs = now
-                            }
-                        } finally {
-                            image.close()
-                        }
-                    }
+        val streamResolution = currentStreamResolution
+        ++cameraGeneration
+        server.disconnectH264Clients()
+        resetEncoderOnAnalyzerThread()
+        stopSurfaceEncoder()
+        h264ChunkStore.resetForNewClient()
+        camera2Pipeline?.stop()
+        camera2Pipeline = Camera2Pipeline(
+            context = this,
+            chunkStore = h264ChunkStore,
+            streamFps = streamFps,
+            onImage = { image, rotationDegrees -> handleCamera2Image(image, rotationDegrees) },
+            onStarted = { minZoom, maxZoom ->
+                runOnUiThread {
+                    minZoomRatio = minZoom
+                    maxZoomRatio = maxZoom
+                    selectedZoomRatio = selectedZoomRatio.coerceIn(minZoomRatio, maxZoomRatio)
+                    updateStatusText("")
                 }
+            },
+            onError = { error ->
+                Log.w(logTag, "Camera2 pipeline failed", error)
+                runOnUiThread {
+                    updateStatusText("Camera2 오류: ${error.message ?: error.javaClass.simpleName}")
+                }
+            },
+        ).also { pipeline ->
+            pipeline.start(
+                useFrontCamera = useFrontCamera,
+                width = streamResolution.width,
+                height = streamResolution.height,
+                bitRate = streamResolution.bitRate,
+                initialZoomRatio = selectedZoomRatio,
+            )
+        }
+    }
 
-            preview = previewUseCase
-            analysis = analysisUseCase
-            cameraProvider.unbindAll()
-            stopSurfaceEncoder()
-            try {
-                camera = cameraProvider.bindToLifecycle(
-                    this,
-                    selectedCameraSelector(),
-                    previewUseCase,
-                    analysisUseCase,
-                )
-                applyZoom()
-            } catch (error: Throwable) {
-                handleCameraBindFailure()
-            }
-        }, ContextCompat.getMainExecutor(this))
+    private fun handleCamera2Image(image: Image, rotationDegrees: Int) {
+        val now = System.nanoTime()
+        if (now - lastPhonePreviewAtNs >= phonePreviewFrameIntervalNs) {
+            updatePhonePreview(image, rotationDegrees)
+            lastPhonePreviewAtNs = now
+        }
+        if (jpegMjpegEnabled && now - lastJpegAtNs >= jpegFrameIntervalNs) {
+            updateJpegFrame(image, rotationDegrees)
+            lastJpegAtNs = now
+        }
     }
 
     private fun encodeH264(image: ImageProxy) {
@@ -693,6 +660,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun updateJpegFrame(image: Image, rotationDegrees: Int) {
+        try {
+            val nv21 = imageToNv21(image)
+            val rawJpeg = ByteArrayOutputStream()
+            val yuvImage = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
+            yuvImage.compressToJpeg(Rect(0, 0, image.width, image.height), 85, rawJpeg)
+
+            val bitmap = BitmapFactory.decodeByteArray(rawJpeg.toByteArray(), 0, rawJpeg.size())
+                ?: return
+            val normalized = normalizeJpegBitmap(bitmap, rotationDegrees, currentStreamResolution)
+            val output = ByteArrayOutputStream()
+            normalized.compress(Bitmap.CompressFormat.JPEG, 82, output)
+            frameStore.update(output.toByteArray())
+
+            if (normalized !== bitmap) normalized.recycle()
+            bitmap.recycle()
+        } catch (error: Throwable) {
+            Log.w(logTag, "Camera2 JPEG frame update failed", error)
+        }
+    }
+
     private fun updatePhonePreview(image: ImageProxy) {
         try {
             val nv21 = imageToNv21(image)
@@ -716,6 +704,31 @@ class MainActivity : ComponentActivity() {
         } catch (error: Throwable) {
             Log.w(logTag, "Phone preview update failed", error)
             // Phone preview is best-effort and must not interrupt the stream.
+        }
+    }
+
+    private fun updatePhonePreview(image: Image, rotationDegrees: Int) {
+        try {
+            val nv21 = imageToNv21(image)
+            val rawJpeg = ByteArrayOutputStream()
+            val yuvImage = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
+            yuvImage.compressToJpeg(Rect(0, 0, image.width, image.height), 60, rawJpeg)
+            rawFrameStore.update(rawJpeg.toByteArray())
+
+            val bitmap = BitmapFactory.decodeByteArray(rawJpeg.toByteArray(), 0, rawJpeg.size())
+                ?: return
+            val normalized = normalizeJpegBitmap(bitmap, rotationDegrees, currentStreamResolution)
+            val previewJpeg = ByteArrayOutputStream()
+            normalized.compress(Bitmap.CompressFormat.JPEG, 85, previewJpeg)
+            phonePreviewFrameStore.update(previewJpeg.toByteArray())
+            runOnUiThread {
+                phonePreviewImage.setImageBitmap(normalized)
+            }
+            if (normalized !== bitmap) {
+                bitmap.recycle()
+            }
+        } catch (error: Throwable) {
+            Log.w(logTag, "Camera2 phone preview update failed", error)
         }
     }
 
@@ -758,31 +771,75 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun imageToNv21(image: ImageProxy): ByteArray {
-        val width = image.width
-        val height = image.height
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+        return imagePlanesToNv21(
+            image.width,
+            image.height,
+            yPlane.buffer,
+            yPlane.rowStride,
+            yPlane.pixelStride,
+            uPlane.buffer,
+            uPlane.rowStride,
+            uPlane.pixelStride,
+            vPlane.buffer,
+            vPlane.rowStride,
+            vPlane.pixelStride,
+        )
+    }
+
+    private fun imageToNv21(image: Image): ByteArray {
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+        return imagePlanesToNv21(
+            image.width,
+            image.height,
+            yPlane.buffer,
+            yPlane.rowStride,
+            yPlane.pixelStride,
+            uPlane.buffer,
+            uPlane.rowStride,
+            uPlane.pixelStride,
+            vPlane.buffer,
+            vPlane.rowStride,
+            vPlane.pixelStride,
+        )
+    }
+
+    private fun imagePlanesToNv21(
+        width: Int,
+        height: Int,
+        yBuffer: java.nio.ByteBuffer,
+        yRowStride: Int,
+        yPixelStride: Int,
+        uBuffer: java.nio.ByteBuffer,
+        uRowStride: Int,
+        uPixelStride: Int,
+        vBuffer: java.nio.ByteBuffer,
+        vRowStride: Int,
+        vPixelStride: Int,
+    ): ByteArray {
         val ySize = width * height
         val uvSize = width * height / 4
         val nv21 = ByteArray(ySize + uvSize * 2)
 
-        val yPlane = image.planes[0]
-        val uPlane = image.planes[1]
-        val vPlane = image.planes[2]
-
         var outputOffset = 0
         for (row in 0 until height) {
-            val rowOffset = row * yPlane.rowStride
+            val rowOffset = row * yRowStride
             for (col in 0 until width) {
-                nv21[outputOffset++] = yPlane.buffer.get(rowOffset + col * yPlane.pixelStride)
+                nv21[outputOffset++] = yBuffer.get(rowOffset + col * yPixelStride)
             }
         }
 
         outputOffset = ySize
         for (row in 0 until height / 2) {
-            val uRowOffset = row * uPlane.rowStride
-            val vRowOffset = row * vPlane.rowStride
+            val uRowOffset = row * uRowStride
+            val vRowOffset = row * vRowStride
             for (col in 0 until width / 2) {
-                nv21[outputOffset++] = vPlane.buffer.get(vRowOffset + col * vPlane.pixelStride)
-                nv21[outputOffset++] = uPlane.buffer.get(uRowOffset + col * uPlane.pixelStride)
+                nv21[outputOffset++] = vBuffer.get(vRowOffset + col * vPixelStride)
+                nv21[outputOffset++] = uBuffer.get(uRowOffset + col * uPixelStride)
             }
         }
 
@@ -799,23 +856,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyZoom() {
-        val currentCamera = camera
-        val zoomState = currentCamera?.cameraInfo?.zoomState?.value
-        if (currentCamera == null || zoomState == null) {
-            updateStatusText("")
-            return
-        }
-
-        selectedZoomRatio = selectedZoomRatio.coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
-        currentCamera.cameraControl.setZoomRatio(selectedZoomRatio)
+        selectedZoomRatio = camera2Pipeline?.setZoomRatio(selectedZoomRatio)
+            ?: selectedZoomRatio.coerceIn(minZoomRatio, maxZoomRatio)
         updateStatusText("")
     }
 
     private fun setZoomRatio(ratio: Float) {
-        val zoomState = camera?.cameraInfo?.zoomState?.value
-        val minZoom = zoomState?.minZoomRatio ?: 1f
-        val maxZoom = zoomState?.maxZoomRatio ?: ratio.coerceAtLeast(1f)
-        selectedZoomRatio = ratio.coerceIn(minZoom, maxZoom)
+        selectedZoomRatio = ratio.coerceIn(minZoomRatio, maxZoomRatio)
         applyZoom()
         saveZoomRatio()
     }
@@ -834,10 +881,6 @@ class MainActivity : ComponentActivity() {
 
     private fun jpegModeButtonLabel(): String {
         return if (jpegMjpegEnabled) "스트림: H.264 + JPEG/MJPEG" else "스트림: H.264 Only"
-    }
-
-    private fun selectedCameraSelector(): CameraSelector {
-        return if (useFrontCamera) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
     }
 
     private fun handleRemoteControl(requestLine: String): Boolean {
@@ -912,9 +955,6 @@ class MainActivity : ComponentActivity() {
     private fun buildStatusJson(): String {
         val streamResolution = currentStreamResolution
         val baseResolution = selectedResolution
-        val zoomState = camera?.cameraInfo?.zoomState?.value
-        val minZoom = zoomState?.minZoomRatio ?: 1f
-        val maxZoom = zoomState?.maxZoomRatio ?: selectedZoomRatio.coerceAtLeast(1f)
         val resolutions = JSONArray()
         resolutionOptions.forEachIndexed { index, resolution ->
             resolutions.put(JSONObject().apply {
@@ -928,8 +968,8 @@ class MainActivity : ComponentActivity() {
 
         return JSONObject().apply {
             put("zoomRatio", selectedZoomRatio.toDouble())
-            put("minZoomRatio", minZoom.toDouble())
-            put("maxZoomRatio", maxZoom.toDouble())
+            put("minZoomRatio", minZoomRatio.toDouble())
+            put("maxZoomRatio", maxZoomRatio.toDouble())
             put("resolutionIndex", selectedResolutionIndex)
             put("resolutionLabel", streamResolution.label)
             put("width", streamResolution.width)
@@ -963,23 +1003,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun focusAt(x: Float, y: Float) {
-        val currentCamera = camera ?: return
-        val pointFactory: MeteringPointFactory = previewView.meteringPointFactory
-        val point = pointFactory.createPoint(x, y)
-        val action = FocusMeteringAction.Builder(
-            point,
-            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
-        )
-            .build()
-
-        currentCamera.cameraControl.startFocusAndMetering(action)
+        val width = previewView.width.takeIf { it > 0 } ?: return
+        val height = previewView.height.takeIf { it > 0 } ?: return
+        camera2Pipeline?.focusAt(x / width, y / height)
         touchFocusLocked = true
         updateStatusText("")
         showFocusRing(x, y)
     }
 
     private fun resetAutoFocus() {
-        camera?.cameraControl?.cancelFocusAndMetering()
+        camera2Pipeline?.resetAutoFocus()
         touchFocusLocked = false
         focusRing.animate().cancel()
         focusRing.alpha = 0f
@@ -1020,6 +1053,11 @@ class MainActivity : ComponentActivity() {
         safeCameraExecute {
             encoderToStop?.stop()
         }
+    }
+
+    private fun stopCamera2Pipeline() {
+        camera2Pipeline?.stop()
+        camera2Pipeline = null
     }
 
     private fun loadResolutionIndex(): Int {

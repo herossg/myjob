@@ -1,0 +1,305 @@
+package com.cnp.mycam
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.MeteringRectangle
+import android.media.Image
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import android.util.Size
+import android.view.Surface
+import androidx.core.content.ContextCompat
+import kotlin.math.max
+import kotlin.math.min
+
+class Camera2Pipeline(
+    private val context: Context,
+    private val chunkStore: H264ChunkStore,
+    private val streamFps: Int,
+    private val onImage: (Image, Int) -> Unit,
+    private val onStarted: (Float, Float) -> Unit,
+    private val onError: (Throwable) -> Unit,
+) {
+    private val tag = "MyCamCamera2"
+    private val cameraManager = context.getSystemService(CameraManager::class.java)
+    private val lock = Any()
+
+    private var thread: HandlerThread? = null
+    private var handler: Handler? = null
+    private var cameraDevice: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var imageReader: ImageReader? = null
+    private var encoder: SurfaceH264Encoder? = null
+    private var requestBuilder: CaptureRequest.Builder? = null
+    private var characteristics: CameraCharacteristics? = null
+    private var activeArray: Rect? = null
+    private var maxZoomRatio = 1f
+    private var zoomRatio = 1f
+    private var touchFocusLocked = false
+    private var cameraGeneration = 0
+    private var sensorOrientation = 0
+    private var currentWidth = 0
+    private var currentHeight = 0
+
+    @SuppressLint("MissingPermission")
+    fun start(useFrontCamera: Boolean, width: Int, height: Int, bitRate: Int, initialZoomRatio: Float) {
+        stop()
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            onError(SecurityException("카메라 권한이 없습니다."))
+            return
+        }
+
+        val generation = synchronized(lock) { ++cameraGeneration }
+        currentWidth = width
+        currentHeight = height
+        zoomRatio = initialZoomRatio.coerceAtLeast(1f)
+        touchFocusLocked = false
+        thread = HandlerThread("MyCam-Camera2").also { it.start() }
+        handler = Handler(thread!!.looper)
+
+        try {
+            val cameraId = findCameraId(useFrontCamera)
+            val selectedCharacteristics = cameraManager.getCameraCharacteristics(cameraId)
+            characteristics = selectedCharacteristics
+            activeArray = selectedCharacteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            maxZoomRatio = selectedCharacteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+                ?.coerceAtLeast(1f) ?: 1f
+            sensorOrientation = selectedCharacteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            zoomRatio = zoomRatio.coerceIn(1f, maxZoomRatio)
+
+            encoder = SurfaceH264Encoder(width, height, streamFps, bitRate, chunkStore).also { it.start() }
+            imageReader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 2).also { reader ->
+                reader.setOnImageAvailableListener({ availableReader ->
+                    val image = availableReader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    try {
+                        onImage(image, sensorOrientation)
+                    } finally {
+                        image.close()
+                    }
+                }, handler)
+            }
+
+            cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    if (!isCurrentGeneration(generation)) {
+                        device.close()
+                        return
+                    }
+                    cameraDevice = device
+                    createSession(device, generation)
+                }
+
+                override fun onDisconnected(device: CameraDevice) {
+                    device.close()
+                    if (isCurrentGeneration(generation)) onError(RuntimeException("카메라 연결이 끊어졌습니다."))
+                }
+
+                override fun onError(device: CameraDevice, error: Int) {
+                    device.close()
+                    if (isCurrentGeneration(generation)) onError(RuntimeException("Camera2 오류: $error"))
+                }
+            }, handler)
+        } catch (error: Throwable) {
+            onError(error)
+            stop()
+        }
+    }
+
+    fun stop() {
+        val oldThread: HandlerThread?
+        synchronized(lock) {
+            cameraGeneration++
+            oldThread = thread
+            thread = null
+            handler = null
+        }
+
+        try {
+            session?.stopRepeating()
+        } catch (_: Throwable) {
+        }
+        try {
+            session?.abortCaptures()
+        } catch (_: Throwable) {
+        }
+        try {
+            session?.close()
+        } catch (_: Throwable) {
+        }
+        session = null
+        try {
+            cameraDevice?.close()
+        } catch (_: Throwable) {
+        }
+        cameraDevice = null
+        try {
+            imageReader?.close()
+        } catch (_: Throwable) {
+        }
+        imageReader = null
+        try {
+            encoder?.stop()
+        } catch (_: Throwable) {
+        }
+        encoder = null
+        requestBuilder = null
+        oldThread?.quitSafely()
+    }
+
+    fun requestKeyFrame() {
+        encoder?.requestKeyFrame()
+    }
+
+    fun setZoomRatio(ratio: Float): Float {
+        zoomRatio = ratio.coerceIn(1f, maxZoomRatio)
+        updateRepeatingRequest()
+        return zoomRatio
+    }
+
+    fun focusAt(normalizedX: Float, normalizedY: Float) {
+        val sensor = activeArray ?: return
+        val builder = requestBuilder ?: return
+        val crop = zoomCrop(sensor, zoomRatio)
+        val focusRect = meteringRect(crop, normalizedX, normalizedY)
+        touchFocusLocked = true
+
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(focusRect))
+        builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(focusRect))
+        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+        submitRepeating(builder)
+        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+    }
+
+    fun resetAutoFocus() {
+        val builder = requestBuilder ?: return
+        touchFocusLocked = false
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        builder.set(CaptureRequest.CONTROL_AF_REGIONS, null)
+        builder.set(CaptureRequest.CONTROL_AE_REGIONS, null)
+        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+        submitRepeating(builder)
+        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+    }
+
+    private fun createSession(device: CameraDevice, generation: Int) {
+        val encoderSurface = encoder?.inputSurface
+        val readerSurface = imageReader?.surface
+        if (encoderSurface == null || readerSurface == null) {
+            onError(IllegalStateException("카메라 출력 Surface를 만들 수 없습니다."))
+            return
+        }
+
+        device.createCaptureSession(
+            listOf(encoderSurface, readerSurface),
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(configuredSession: CameraCaptureSession) {
+                    if (!isCurrentGeneration(generation)) {
+                        configuredSession.close()
+                        return
+                    }
+                    session = configuredSession
+                    try {
+                        requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                            addTarget(encoderSurface)
+                            addTarget(readerSurface)
+                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                            set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                            set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                            set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+                            set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
+                        }
+                        updateRepeatingRequest()
+                        onStarted(1f, maxZoomRatio)
+                    } catch (error: Throwable) {
+                        onError(error)
+                    }
+                }
+
+                override fun onConfigureFailed(configuredSession: CameraCaptureSession) {
+                    onError(RuntimeException("Camera2 세션 구성에 실패했습니다."))
+                }
+            },
+            handler,
+        )
+    }
+
+    private fun updateRepeatingRequest() {
+        val sensor = activeArray
+        val builder = requestBuilder ?: return
+        if (sensor != null) {
+            builder.set(CaptureRequest.SCALER_CROP_REGION, zoomCrop(sensor, zoomRatio))
+        }
+        if (!touchFocusLocked) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        }
+        submitRepeating(builder)
+    }
+
+    private fun submitRepeating(builder: CaptureRequest.Builder) {
+        try {
+            session?.setRepeatingRequest(builder.build(), null, handler)
+        } catch (error: Throwable) {
+            Log.w(tag, "setRepeatingRequest failed", error)
+            onError(error)
+        }
+    }
+
+    private fun findCameraId(useFrontCamera: Boolean): String {
+        val targetFacing = if (useFrontCamera) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        return cameraManager.cameraIdList.firstOrNull { cameraId ->
+            cameraManager.getCameraCharacteristics(cameraId)
+                .get(CameraCharacteristics.LENS_FACING) == targetFacing
+        } ?: cameraManager.cameraIdList.first()
+    }
+
+    private fun zoomCrop(sensor: Rect, ratio: Float): Rect {
+        val safeRatio = ratio.coerceIn(1f, maxZoomRatio)
+        val cropWidth = (sensor.width() / safeRatio).toInt().coerceAtLeast(1)
+        val cropHeight = (sensor.height() / safeRatio).toInt().coerceAtLeast(1)
+        val left = sensor.left + (sensor.width() - cropWidth) / 2
+        val top = sensor.top + (sensor.height() - cropHeight) / 2
+        return Rect(left, top, left + cropWidth, top + cropHeight)
+    }
+
+    private fun meteringRect(crop: Rect, normalizedX: Float, normalizedY: Float): MeteringRectangle {
+        val x = crop.left + (crop.width() * normalizedX.coerceIn(0f, 1f)).toInt()
+        val y = crop.top + (crop.height() * normalizedY.coerceIn(0f, 1f)).toInt()
+        val size = min(crop.width(), crop.height()) / 8
+        val half = max(size / 2, 1)
+        val rect = Rect(
+            (x - half).coerceIn(crop.left, crop.right - 1),
+            (y - half).coerceIn(crop.top, crop.bottom - 1),
+            (x + half).coerceIn(crop.left + 1, crop.right),
+            (y + half).coerceIn(crop.top + 1, crop.bottom),
+        )
+        return MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX)
+    }
+
+    private fun isCurrentGeneration(generation: Int): Boolean {
+        return synchronized(lock) { generation == cameraGeneration }
+    }
+
+    data class State(
+        val size: Size,
+        val minZoomRatio: Float,
+        val maxZoomRatio: Float,
+    )
+}
