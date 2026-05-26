@@ -498,7 +498,7 @@ class MainActivity : ComponentActivity() {
             context = this,
             chunkStore = h264ChunkStore,
             streamFps = streamFps,
-            onImage = { image, rotationDegrees -> handleCamera2Image(image, rotationDegrees) },
+            onImage = { image -> handleCamera2Image(image) },
             onStarted = { minZoom, maxZoom ->
                 runOnUiThread {
                     minZoomRatio = minZoom
@@ -524,14 +524,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleCamera2Image(image: Image, rotationDegrees: Int) {
+    private fun handleCamera2Image(image: Image) {
+        val previewRotationDegrees = 0
         val now = System.nanoTime()
         if (now - lastPhonePreviewAtNs >= phonePreviewFrameIntervalNs) {
-            updatePhonePreview(image, rotationDegrees)
+            updatePhonePreview(image, previewRotationDegrees)
             lastPhonePreviewAtNs = now
         }
         if (jpegMjpegEnabled && now - lastJpegAtNs >= jpegFrameIntervalNs) {
-            updateJpegFrame(image, rotationDegrees)
+            updateJpegFrame(image, previewRotationDegrees)
             lastJpegAtNs = now
         }
     }

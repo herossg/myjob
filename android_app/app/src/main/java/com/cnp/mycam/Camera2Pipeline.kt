@@ -27,7 +27,7 @@ class Camera2Pipeline(
     private val context: Context,
     private val chunkStore: H264ChunkStore,
     private val streamFps: Int,
-    private val onImage: (Image, Int) -> Unit,
+    private val onImage: (Image) -> Unit,
     private val onStarted: (Float, Float) -> Unit,
     private val onError: (Throwable) -> Unit,
 ) {
@@ -83,7 +83,7 @@ class Camera2Pipeline(
                 reader.setOnImageAvailableListener({ availableReader ->
                     val image = availableReader.acquireLatestImage() ?: return@setOnImageAvailableListener
                     try {
-                        onImage(image, sensorOrientation)
+                        onImage(image)
                     } finally {
                         image.close()
                     }
