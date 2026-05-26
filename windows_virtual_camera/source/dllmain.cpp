@@ -44,7 +44,6 @@ constexpr UINT32 kHeight = 360;
 constexpr UINT32 kFps = 30;
 constexpr LONGLONG kFrameDuration = 10'000'000 / kFps;
 constexpr DWORD kMaxReusableFrameAgeMs = 750;
-constexpr bool kUseDirectDxgiSamples = false;
 constexpr DWORD kLumaBytes = kWidth * kHeight;
 constexpr DWORD kImageBytes = kWidth * kHeight * 3 / 2;
 constexpr DWORD kYuy2Bytes = kWidth * kHeight * 2;
@@ -56,6 +55,12 @@ DWORD Nv12Bytes(UINT32 width, UINT32 height) {
 
 DWORD Yuy2Bytes(UINT32 width, UINT32 height) {
     return width * height * 2;
+}
+
+long long MicrosBetween(
+    const std::chrono::steady_clock::time_point& start,
+    const std::chrono::steady_clock::time_point& end) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
 }
 
 std::atomic<long> g_objectCount = 0;
@@ -106,6 +111,22 @@ bool IsGpuDecodeRequested() {
         ch = static_cast<wchar_t>(std::towlower(ch));
     }
     return wcsstr(buffer, L"gpu") != nullptr;
+}
+
+bool IsDirectDxgiSamplesRequested() {
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, kDecodeModePath, L"r, ccs=UTF-8") != 0 || file == nullptr) {
+        return false;
+    }
+
+    wchar_t buffer[64]{};
+    fgetws(buffer, ARRAYSIZE(buffer), file);
+    fclose(file);
+
+    for (wchar_t& ch : buffer) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    return wcsstr(buffer, L"direct") != nullptr;
 }
 
 struct DecodedFrame {
@@ -609,7 +630,7 @@ private:
 
             if (d3dDecodeEnabled_) {
                 DecodedFrame candidate;
-                hr = CopySampleToGpuTexture(producedSample.Get(), candidate, !kUseDirectDxgiSamples);
+                hr = CopySampleToGpuTexture(producedSample.Get(), candidate, true);
                 if (SUCCEEDED(hr)) {
                     decodedFrame = candidate;
                     continue;
@@ -649,6 +670,9 @@ private:
             HRESULT cpuCopyHr = CopyTextureToCpuNv12(sourceTexture.Get(), decodedFrame);
             if (FAILED(cpuCopyHr)) {
                 return cpuCopyHr;
+            }
+            if (!IsDirectDxgiSamplesRequested()) {
+                return S_OK;
             }
         }
 
@@ -834,6 +858,49 @@ public:
         return true;
     }
 
+    bool WaitForLatestFrameForRequest(
+        BYTE* directDestination,
+        DWORD directLength,
+        BYTE* scratchDestination,
+        DWORD scratchLength,
+        UINT32 requestedWidth,
+        UINT32 requestedHeight,
+        UINT64& lastSeenFrameSequence,
+        DWORD timeoutMs,
+        DWORD& frameAgeMs,
+        UINT32& width,
+        UINT32& height,
+        bool& copiedDirectly) {
+        if (directDestination == nullptr || scratchDestination == nullptr) return false;
+        frameAgeMs = 0;
+        copiedDirectly = false;
+
+        std::unique_lock<std::mutex> lock(frameMutex_);
+        frameCondition_.wait_for(
+            lock,
+            std::chrono::milliseconds(timeoutMs),
+            [&]() {
+                return !latestFrame_.empty() && frameSequence_ != lastSeenFrameSequence;
+            });
+        frameAgeMs = GetLatestFrameAgeMsLocked();
+        if (frameAgeMs > kMaxReusableFrameAgeMs) return false;
+        const DWORD bytes = Nv12Bytes(latestFrameWidth_, latestFrameHeight_);
+        if (latestFrame_.empty() || latestFrame_.size() != bytes) return false;
+
+        width = latestFrameWidth_;
+        height = latestFrameHeight_;
+        if (width == requestedWidth && height == requestedHeight) {
+            if (directLength < bytes) return false;
+            memcpy(directDestination, latestFrame_.data(), bytes);
+            copiedDirectly = true;
+        } else {
+            if (scratchLength < bytes) return false;
+            memcpy(scratchDestination, latestFrame_.data(), bytes);
+        }
+        lastSeenFrameSequence = frameSequence_;
+        return true;
+    }
+
     bool WaitForLatestGpuFrame(
         ID3D11Texture2D** texture,
         UINT& subresource,
@@ -965,14 +1032,21 @@ private:
                 break;
             }
 
-            std::vector<BYTE> encoded(frameLength);
-            hr = ReadExact(request, encoded.data(), frameLength);
+            if (encodedFrameBuffer_.size() < frameLength) {
+                encodedFrameBuffer_.resize(frameLength);
+            }
+            const auto readStart = std::chrono::steady_clock::now();
+            hr = ReadExact(request, encodedFrameBuffer_.data(), frameLength);
+            const auto readEnd = std::chrono::steady_clock::now();
             if (FAILED(hr)) break;
 
             DecodedFrame decoded;
-            hr = decoder.Decode(encoded.data(), frameLength, decoded);
+            const auto decodeStart = std::chrono::steady_clock::now();
+            hr = decoder.Decode(encodedFrameBuffer_.data(), frameLength, decoded);
+            const auto decodeEnd = std::chrono::steady_clock::now();
             const DWORD decodedCpuBytes = Nv12Bytes(decoded.cpuWidth, decoded.cpuHeight);
             if (SUCCEEDED(hr) && ((decodedCpuBytes > 0 && decoded.cpuNv12.size() == decodedCpuBytes) || decoded.gpuTexture != nullptr)) {
+                const auto storeStart = std::chrono::steady_clock::now();
                 std::lock_guard<std::mutex> lock(frameMutex_);
                 if (decoded.gpuTexture != nullptr) {
                     latestGpuTexture_ = decoded.gpuTexture;
@@ -1003,7 +1077,12 @@ private:
                 latestFrameTime_ = std::chrono::steady_clock::now();
                 frameSequence_++;
                 frameCondition_.notify_all();
+                const auto storeEnd = std::chrono::steady_clock::now();
                 decodedFrames_++;
+                readMicrosAccum_ += MicrosBetween(readStart, readEnd);
+                decodeMicrosAccum_ += MicrosBetween(decodeStart, decodeEnd);
+                storeMicrosAccum_ += MicrosBetween(storeStart, storeEnd);
+                encodedBytesAccum_ += frameLength;
                 if (decodedFrames_ == 1 || decodedFrames_ % 60 == 0) {
                     const auto now = std::chrono::steady_clock::now();
                     double fps = 0.0;
@@ -1012,8 +1091,26 @@ private:
                         if (elapsedMs > 0) fps = 60000.0 / static_cast<double>(elapsedMs);
                     }
                     lastDecodeLogTime_ = now;
-                    wchar_t message[128]{};
-                    StringCchPrintfW(message, ARRAYSIZE(message), L"H.264 decoded frames: %llu, fps=%.1f", decodedFrames_, fps);
+                    const unsigned long long framesForAverage = decodedFrames_ == 1 ? 1 : 60;
+                    const double readMs = readMicrosAccum_ / 1000.0 / framesForAverage;
+                    const double decodeMs = decodeMicrosAccum_ / 1000.0 / framesForAverage;
+                    const double storeMs = storeMicrosAccum_ / 1000.0 / framesForAverage;
+                    const double avgKb = encodedBytesAccum_ / 1024.0 / framesForAverage;
+                    readMicrosAccum_ = 0;
+                    decodeMicrosAccum_ = 0;
+                    storeMicrosAccum_ = 0;
+                    encodedBytesAccum_ = 0;
+                    wchar_t message[256]{};
+                    StringCchPrintfW(
+                        message,
+                        ARRAYSIZE(message),
+                        L"H.264 decoded frames: %llu, fps=%.1f, avgMs read=%.2f decode=%.2f store=%.2f, avgKB=%.1f",
+                        decodedFrames_,
+                        fps,
+                        readMs,
+                        decodeMs,
+                        storeMs,
+                        avgKb);
                     LogLine(message);
                 }
             }
@@ -1085,6 +1182,11 @@ private:
     UINT64 frameSequence_ = 0;
     unsigned long long decodedFrames_ = 0;
     std::chrono::steady_clock::time_point lastDecodeLogTime_{};
+    std::vector<BYTE> encodedFrameBuffer_;
+    long long readMicrosAccum_ = 0;
+    long long decodeMicrosAccum_ = 0;
+    long long storeMicrosAccum_ = 0;
+    unsigned long long encodedBytesAccum_ = 0;
 };
 
 class MjpegReceiver {
@@ -1409,8 +1511,7 @@ public:
         if (FAILED(hr)) return hr;
         H264Receiver::Instance().EnsureStarted();
 
-        if constexpr (kUseDirectDxgiSamples) {
-        if (IsGpuDecodeRequested() && subtype == MFVideoFormat_NV12) {
+        if (IsGpuDecodeRequested() && IsDirectDxgiSamplesRequested() && subtype == MFVideoFormat_NV12) {
             ComPtr<ID3D11Texture2D> gpuTexture;
             UINT gpuSubresource = 0;
             DWORD gpuFrameAgeMs = 0;
@@ -1469,16 +1570,13 @@ public:
                 LogLine(L"MFCreateDXGISurfaceBuffer failed; falling back to CPU sample.");
             }
         }
-        }
 
         hr = MFCreateMemoryBuffer(outputBytes, &buffer);
         if (FAILED(hr)) return hr;
         hr = buffer->Lock(&data, &maxLength, nullptr);
         if (FAILED(hr)) return hr;
 
-        if (sampleFrameBuffer_.size() != outputBytes) {
-            sampleFrameBuffer_.resize(outputBytes);
-        }
+        const auto sampleStart = std::chrono::steady_clock::now();
         DWORD h264FrameAgeMs = 0;
         const DWORD maxSourceBytes = Nv12Bytes(1920, 1080);
         if (sourceFrameBuffer_.size() != maxSourceBytes) {
@@ -1486,14 +1584,22 @@ public:
         }
         UINT32 sourceWidth = kWidth;
         UINT32 sourceHeight = kHeight;
-        bool usedH264Frame = H264Receiver::Instance().WaitForLatestFrame(
+        bool copiedH264Directly = false;
+        const auto waitStart = std::chrono::steady_clock::now();
+        bool usedH264Frame = H264Receiver::Instance().WaitForLatestFrameForRequest(
+            data,
+            outputBytes,
             sourceFrameBuffer_.data(),
             static_cast<DWORD>(sourceFrameBuffer_.size()),
+            requestedWidth,
+            requestedHeight,
             lastH264FrameSequence_,
             50,
             h264FrameAgeMs,
             sourceWidth,
-            sourceHeight);
+            sourceHeight,
+            copiedH264Directly);
+        const auto waitEnd = std::chrono::steady_clock::now();
         bool usedPhoneFrame = usedH264Frame;
         if (!usedPhoneFrame) {
             usedPhoneFrame = MjpegReceiver::Instance().CopyLatestFrame(sourceFrameBuffer_.data(), kImageBytes);
@@ -1505,16 +1611,17 @@ public:
             sourceWidth = kWidth;
             sourceHeight = kHeight;
         }
-        if (requestedWidth == sourceWidth && requestedHeight == sourceHeight) {
-            memcpy(sampleFrameBuffer_.data(), sourceFrameBuffer_.data(), Nv12Bytes(sourceWidth, sourceHeight));
+        const auto transformStart = std::chrono::steady_clock::now();
+        bool scaledFrame = false;
+        if (copiedH264Directly) {
+            // The H.264 receiver already copied the NV12 frame directly into the MF buffer.
+        } else if (requestedWidth == sourceWidth && requestedHeight == sourceHeight) {
+            memcpy(data, sourceFrameBuffer_.data(), outputBytes);
         } else {
-            if (scaledFrameBuffer_.size() != Nv12Bytes(requestedWidth, requestedHeight)) {
-                scaledFrameBuffer_.resize(Nv12Bytes(requestedWidth, requestedHeight));
-            }
-            ScaleNv12(sourceFrameBuffer_.data(), sourceWidth, sourceHeight, scaledFrameBuffer_.data(), requestedWidth, requestedHeight);
-            memcpy(sampleFrameBuffer_.data(), scaledFrameBuffer_.data(), outputBytes);
+            ScaleNv12(sourceFrameBuffer_.data(), sourceWidth, sourceHeight, data, requestedWidth, requestedHeight);
+            scaledFrame = true;
         }
-        memcpy(data, sampleFrameBuffer_.data(), outputBytes);
+        const auto transformEnd = std::chrono::steady_clock::now();
         hr = buffer->Unlock();
         if (FAILED(hr)) return hr;
         hr = buffer->SetCurrentLength(outputBytes);
@@ -1533,6 +1640,12 @@ public:
         }
 
         ++frameIndex_;
+        sampleMicrosAccum_ += MicrosBetween(sampleStart, std::chrono::steady_clock::now());
+        sampleWaitMicrosAccum_ += MicrosBetween(waitStart, waitEnd);
+        sampleTransformMicrosAccum_ += MicrosBetween(transformStart, transformEnd);
+        if (scaledFrame) {
+            scaledFrameCount_++;
+        }
         if (frameIndex_ == 1 || frameIndex_ % 30 == 0) {
             const auto now = std::chrono::steady_clock::now();
             double fps = 0.0;
@@ -1541,17 +1654,36 @@ public:
                 if (elapsedMs > 0) fps = 30000.0 / static_cast<double>(elapsedMs);
             }
             lastSampleLogTime_ = now;
-            wchar_t message[160]{};
+            const unsigned long long framesForAverage = frameIndex_ == 1 ? 1 : 30;
+            const double sampleMs = sampleMicrosAccum_ / 1000.0 / framesForAverage;
+            const double waitMs = sampleWaitMicrosAccum_ / 1000.0 / framesForAverage;
+            const double transformMs = sampleTransformMicrosAccum_ / 1000.0 / framesForAverage;
+            const unsigned long long scaledFrames = scaledFrameCount_;
+            sampleMicrosAccum_ = 0;
+            sampleWaitMicrosAccum_ = 0;
+            sampleTransformMicrosAccum_ = 0;
+            scaledFrameCount_ = 0;
+            wchar_t message[256]{};
             StringCchPrintfW(
                 message,
                 ARRAYSIZE(message),
-                L"%s RequestSample queued frame: %llu, fps=%.1f, source=%s, format=%s, ageMs=%lu",
+                L"%s RequestSample queued frame: %llu, fps=%.1f, source=%s, format=%s, ageMs=%lu, avgMs sample=%.2f wait=%.2f transform=%.2f, scaled=%llu/%llu, direct=%s, src=%ux%u req=%ux%u",
                 logName_,
                 frameIndex_,
                 fps,
                 usedH264Frame ? L"h264" : (usedPhoneFrame ? L"mjpeg" : L"fallback"),
                 L"NV12",
-                usedH264Frame ? h264FrameAgeMs : 0);
+                usedH264Frame ? h264FrameAgeMs : 0,
+                sampleMs,
+                waitMs,
+                transformMs,
+                scaledFrames,
+                framesForAverage,
+                copiedH264Directly ? L"yes" : L"no",
+                sourceWidth,
+                sourceHeight,
+                requestedWidth,
+                requestedHeight);
             LogLine(message);
         }
         return eventQueue_->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK, sample.Get());
@@ -1619,9 +1751,11 @@ private:
     std::mutex timingMutex_;
     std::chrono::steady_clock::time_point nextFrameDue_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point lastSampleLogTime_{};
-    std::vector<BYTE> sampleFrameBuffer_;
     std::vector<BYTE> sourceFrameBuffer_;
-    std::vector<BYTE> scaledFrameBuffer_;
+    long long sampleMicrosAccum_ = 0;
+    long long sampleWaitMicrosAccum_ = 0;
+    long long sampleTransformMicrosAccum_ = 0;
+    unsigned long long scaledFrameCount_ = 0;
 };
 
 class PhoneWebcamMediaSource final : public IMFMediaSourceEx, public IMFGetService, public IMFSampleAllocatorControl {
