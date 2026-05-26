@@ -67,6 +67,9 @@ internal sealed class MyCamForm : Form
     private bool allowExit;
     private bool updatingResolutionBox;
     private bool controlsHidden;
+    private Rectangle restoreBounds;
+    private FormWindowState restoreWindowState;
+    private FormBorderStyle restoreBorderStyle;
     private int phoneStreamWidth = 640;
     private int phoneStreamHeight = 360;
     private int virtualPreviewFailures;
@@ -193,13 +196,13 @@ internal sealed class MyCamForm : Form
         previewPanel.Dock = DockStyle.Fill;
         previewPanel.BackColor = Color.FromArgb(18, 21, 27);
         previewPanel.Padding = new Padding(16, 12, 16, 12);
-        previewPanel.Resize += (_, _) => PositionChromeToggleButton();
+        previewPanel.Resize += (_, _) => ApplyPreviewLayout();
         previewPanel.Controls.Add(previewBox);
         previewPanel.Controls.Add(previewOverlay);
         previewPanel.Controls.Add(chromeToggleButton);
         previewOverlay.BringToFront();
         chromeToggleButton.BringToFront();
-        PositionChromeToggleButton();
+        ApplyPreviewLayout();
 
         footerPanel.Dock = DockStyle.Bottom;
         footerPanel.Height = 110;
@@ -263,12 +266,55 @@ internal sealed class MyCamForm : Form
     private void ToggleControls()
     {
         controlsHidden = !controlsHidden;
+        if (controlsHidden)
+        {
+            restoreBounds = Bounds;
+            restoreWindowState = WindowState;
+            restoreBorderStyle = FormBorderStyle;
+            FormBorderStyle = FormBorderStyle.None;
+            WindowState = FormWindowState.Maximized;
+        }
+        else
+        {
+            WindowState = restoreWindowState;
+            FormBorderStyle = restoreBorderStyle;
+            if (restoreWindowState == FormWindowState.Normal && !restoreBounds.IsEmpty)
+            {
+                Bounds = restoreBounds;
+            }
+        }
+
         headerPanel.Visible = !controlsHidden;
         footerPanel.Visible = !controlsHidden;
         previewPanel.Padding = controlsHidden ? Padding.Empty : new Padding(16, 12, 16, 12);
         chromeToggleButton.Text = controlsHidden ? "UI 표시" : "UI 숨김";
         chromeToggleButton.BringToFront();
+        ApplyPreviewLayout();
+    }
+
+    private void ApplyPreviewLayout()
+    {
+        if (!controlsHidden)
+        {
+            previewBox.Dock = DockStyle.Fill;
+            previewBox.SizeMode = PictureBoxSizeMode.Zoom;
+            previewBox.Location = Point.Empty;
+            PositionChromeToggleButton();
+            return;
+        }
+
+        previewBox.Dock = DockStyle.None;
+        previewBox.SizeMode = PictureBoxSizeMode.Normal;
+
+        var targetWidth = Math.Max(1, phoneStreamWidth);
+        var targetHeight = Math.Max(1, phoneStreamHeight);
+        previewBox.Size = new Size(targetWidth, targetHeight);
+        previewBox.Location = new Point(
+            (previewPanel.ClientSize.Width - targetWidth) / 2,
+            (previewPanel.ClientSize.Height - targetHeight) / 2);
+
         PositionChromeToggleButton();
+        chromeToggleButton.BringToFront();
     }
 
     private void BuildTray()
@@ -412,6 +458,8 @@ internal sealed class MyCamForm : Form
 
         capture.Set(CvProps.BufferSize, 1);
         capture.Set(CvProps.Fps, 30);
+        capture.Set(CvProps.FrameWidth, phoneStreamWidth);
+        capture.Set(CvProps.FrameHeight, phoneStreamHeight);
         return capture;
     }
 
@@ -526,6 +574,7 @@ internal sealed class MyCamForm : Form
                 phoneStreamWidth = status.Width;
                 phoneStreamHeight = status.Height;
                 ResetVirtualPreviewCapture();
+                ApplyPreviewLayout();
             }
 
             UpdateResolutionBox(status);
@@ -576,6 +625,11 @@ internal sealed class MyCamForm : Form
         if (boxWidth <= 0 || boxHeight <= 0 || imageWidth <= 0 || imageHeight <= 0)
         {
             return previewBox.ClientRectangle;
+        }
+
+        if (previewBox.SizeMode == PictureBoxSizeMode.Normal)
+        {
+            return new Rectangle(0, 0, Math.Min(boxWidth, imageWidth), Math.Min(boxHeight, imageHeight));
         }
 
         var scale = Math.Min(boxWidth / (double)imageWidth, boxHeight / (double)imageHeight);

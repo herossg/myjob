@@ -385,6 +385,38 @@ DWORD VisibleNv12Bytes(UINT32 width, UINT32 height) {
     return width * height * 3 / 2;
 }
 
+bool CopyVisibleNv12(
+    const BYTE* source,
+    UINT32 sourceWidth,
+    UINT32 sourceHeight,
+    BYTE* destination,
+    DWORD destinationLength,
+    UINT32 destWidth,
+    UINT32 destHeight) {
+    if (source == nullptr || destination == nullptr) return false;
+    if (sourceWidth == 0 || sourceHeight == 0 || destWidth == 0 || destHeight == 0) return false;
+    if (sourceWidth != destWidth) return false;
+
+    const UINT32 visibleHeight = VisibleSourceHeight(sourceWidth, sourceHeight, destWidth, destHeight);
+    if (visibleHeight != destHeight) return false;
+
+    const DWORD destBytes = Nv12Bytes(destWidth, destHeight);
+    if (destinationLength < destBytes) return false;
+
+    if (sourceHeight == destHeight) {
+        memcpy(destination, source, destBytes);
+        return true;
+    }
+
+    const DWORD destYBytes = destWidth * destHeight;
+    const DWORD destUvBytes = destYBytes / 2;
+    const DWORD sourceYBytes = sourceWidth * sourceHeight;
+
+    memcpy(destination, source, destYBytes);
+    memcpy(destination + destYBytes, source + sourceYBytes, destUvBytes);
+    return true;
+}
+
 HRESULT CopySampleToCameraNv12(IMFSample* sample, UINT32 sourceWidth, UINT32 sourceHeight, std::vector<BYTE>& frameBuffer) {
     if (sample == nullptr || sourceWidth == 0 || sourceHeight == 0) return E_INVALIDARG;
 
@@ -906,9 +938,14 @@ public:
 
         width = latestFrameWidth_;
         height = latestFrameHeight_;
-        if (width == requestedWidth && height == requestedHeight) {
-            if (directLength < bytes) return false;
-            memcpy(directDestination, latestFrame_.data(), bytes);
+        if (CopyVisibleNv12(
+            latestFrame_.data(),
+            width,
+            height,
+            directDestination,
+            directLength,
+            requestedWidth,
+            requestedHeight)) {
             copiedDirectly = true;
         } else {
             if (scratchLength < bytes) return false;
@@ -1492,7 +1529,6 @@ public:
     STDMETHODIMP RequestSample(IUnknown* token) override {
         if (isShutdown_) return MF_E_SHUTDOWN;
         if (!isRunning_) return MF_E_INVALIDREQUEST;
-        PaceFrame();
 
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> buffer;
@@ -1633,9 +1669,16 @@ public:
         const auto transformStart = std::chrono::steady_clock::now();
         bool scaledFrame = false;
         if (copiedH264Directly) {
-            // The H.264 receiver already copied the NV12 frame directly into the MF buffer.
+            // The H.264 receiver already copied or cropped the NV12 frame into the MF buffer.
         } else if (requestedWidth == sourceWidth && requestedHeight == visibleSourceHeight) {
-            memcpy(data, sourceFrameBuffer_.data(), VisibleNv12Bytes(sourceWidth, visibleSourceHeight));
+            CopyVisibleNv12(
+                sourceFrameBuffer_.data(),
+                sourceWidth,
+                sourceHeight,
+                data,
+                outputBytes,
+                requestedWidth,
+                requestedHeight);
         } else {
             ScaleNv12(sourceFrameBuffer_.data(), sourceWidth, visibleSourceHeight, data, requestedWidth, requestedHeight);
             scaledFrame = true;
@@ -1717,7 +1760,6 @@ public:
         isRunning_ = true;
         frameIndex_ = 0;
         lastH264FrameSequence_ = 0;
-        nextFrameDue_ = std::chrono::steady_clock::now();
         lastSampleLogTime_ = {};
         H264Receiver::Instance().EnsureStarted();
         wchar_t message[96]{};
@@ -1746,18 +1788,6 @@ public:
     }
 
 private:
-    void PaceFrame() {
-        std::unique_lock<std::mutex> lock(timingMutex_);
-        const auto now = std::chrono::steady_clock::now();
-        if (nextFrameDue_ > now) {
-            const auto delay = nextFrameDue_ - now;
-            lock.unlock();
-            std::this_thread::sleep_for(delay);
-            lock.lock();
-        }
-        nextFrameDue_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000 / kFps);
-    }
-
     volatile long refCount_ = 1;
     PhoneWebcamMediaSource* parent_ = nullptr;
     ComPtr<IMFMediaEventQueue> eventQueue_;
@@ -1767,8 +1797,6 @@ private:
     bool isRunning_ = false;
     UINT64 frameIndex_ = 0;
     UINT64 lastH264FrameSequence_ = 0;
-    std::mutex timingMutex_;
-    std::chrono::steady_clock::time_point nextFrameDue_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point lastSampleLogTime_{};
     std::vector<BYTE> sourceFrameBuffer_;
     long long sampleMicrosAccum_ = 0;
