@@ -368,6 +368,23 @@ void ScaleNv12(const BYTE* source, UINT32 sourceWidth, UINT32 sourceHeight, BYTE
     }
 }
 
+UINT32 VisibleSourceHeight(UINT32 sourceWidth, UINT32 sourceHeight, UINT32 requestedWidth, UINT32 requestedHeight) {
+    if (sourceWidth == 0 || sourceHeight == 0 || requestedWidth == 0 || requestedHeight == 0) {
+        return sourceHeight;
+    }
+
+    const UINT32 expectedHeight = static_cast<UINT32>(
+        (static_cast<UINT64>(sourceWidth) * requestedHeight + requestedWidth / 2) / requestedWidth);
+    if (expectedHeight > 0 && expectedHeight < sourceHeight && sourceHeight - expectedHeight <= 16) {
+        return expectedHeight & ~1u;
+    }
+    return sourceHeight;
+}
+
+DWORD VisibleNv12Bytes(UINT32 width, UINT32 height) {
+    return width * height * 3 / 2;
+}
+
 HRESULT CopySampleToCameraNv12(IMFSample* sample, UINT32 sourceWidth, UINT32 sourceHeight, std::vector<BYTE>& frameBuffer) {
     if (sample == nullptr || sourceWidth == 0 || sourceHeight == 0) return E_INVALIDARG;
 
@@ -1579,7 +1596,7 @@ public:
 
         const auto sampleStart = std::chrono::steady_clock::now();
         DWORD h264FrameAgeMs = 0;
-        const DWORD maxSourceBytes = Nv12Bytes(1920, 1080);
+        const DWORD maxSourceBytes = Nv12Bytes(4096, 2304);
         if (sourceFrameBuffer_.size() != maxSourceBytes) {
             sourceFrameBuffer_.resize(maxSourceBytes);
         }
@@ -1612,14 +1629,15 @@ public:
             sourceWidth = kWidth;
             sourceHeight = kHeight;
         }
+        const UINT32 visibleSourceHeight = VisibleSourceHeight(sourceWidth, sourceHeight, requestedWidth, requestedHeight);
         const auto transformStart = std::chrono::steady_clock::now();
         bool scaledFrame = false;
         if (copiedH264Directly) {
             // The H.264 receiver already copied the NV12 frame directly into the MF buffer.
-        } else if (requestedWidth == sourceWidth && requestedHeight == sourceHeight) {
-            memcpy(data, sourceFrameBuffer_.data(), outputBytes);
+        } else if (requestedWidth == sourceWidth && requestedHeight == visibleSourceHeight) {
+            memcpy(data, sourceFrameBuffer_.data(), VisibleNv12Bytes(sourceWidth, visibleSourceHeight));
         } else {
-            ScaleNv12(sourceFrameBuffer_.data(), sourceWidth, sourceHeight, data, requestedWidth, requestedHeight);
+            ScaleNv12(sourceFrameBuffer_.data(), sourceWidth, visibleSourceHeight, data, requestedWidth, requestedHeight);
             scaledFrame = true;
         }
         const auto transformEnd = std::chrono::steady_clock::now();
@@ -1682,7 +1700,7 @@ public:
                 framesForAverage,
                 copiedH264Directly ? L"yes" : L"no",
                 sourceWidth,
-                sourceHeight,
+                visibleSourceHeight,
                 requestedWidth,
                 requestedHeight);
             LogLine(message);
