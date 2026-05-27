@@ -214,9 +214,14 @@ class SurfaceH264Encoder(
 
     private fun frameCapturedAtElapsedMs(): Long {
         val nowMs = SystemClock.elapsedRealtime()
-        val presentationMs = bufferInfo.presentationTimeUs / 1_000L
-        return if (presentationMs > 0 && presentationMs <= nowMs + 1_000 && nowMs - presentationMs <= 10_000) {
-            presentationMs
+        val presentationMonotonicMs = bufferInfo.presentationTimeUs / 1_000L
+        val monotonicToElapsedOffsetMs = nowMs - (System.nanoTime() / 1_000_000L)
+        val presentationElapsedMs = presentationMonotonicMs + monotonicToElapsedOffsetMs
+        return if (presentationMonotonicMs > 0 &&
+            presentationElapsedMs <= nowMs + 1_000 &&
+            nowMs - presentationElapsedMs <= 10_000
+        ) {
+            presentationElapsedMs
         } else {
             nowMs
         }

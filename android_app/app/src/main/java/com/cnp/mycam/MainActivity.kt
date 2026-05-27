@@ -523,23 +523,28 @@ class MainActivity : ComponentActivity() {
                 bitRate = streamResolution.bitRate,
                 previewWidth = cpuPreviewResolution.width,
                 previewHeight = cpuPreviewResolution.height,
+                portraitMode = usePortraitMode,
                 initialZoomRatio = selectedZoomRatio,
             )
         }
     }
 
     private fun camera2CpuPreviewResolution(streamResolution: StreamResolution): StreamResolution {
-        if (jpegMjpegEnabled) return streamResolution
+        val sourceWidth = maxOf(streamResolution.width, streamResolution.height)
+        val sourceHeight = minOf(streamResolution.width, streamResolution.height)
+        if (jpegMjpegEnabled) {
+            return StreamResolution("preview", sourceWidth, sourceHeight, streamResolution.bitRate)
+        }
 
-        val previewWidth = streamResolution.width.coerceAtMost(640)
-        val previewHeight = ((previewWidth * streamResolution.height) / streamResolution.width)
+        val previewWidth = sourceWidth.coerceAtMost(640)
+        val previewHeight = ((previewWidth * sourceHeight) / sourceWidth)
             .coerceAtLeast(2)
             .let { if (it % 2 == 0) it else it - 1 }
         return StreamResolution("preview", previewWidth, previewHeight, streamResolution.bitRate)
     }
 
     private fun handleCamera2Image(image: Image) {
-        val previewRotationDegrees = 0
+        val previewRotationDegrees = if (usePortraitMode) 90 else 0
         val now = System.nanoTime()
         if (now - lastPhonePreviewAtNs >= phonePreviewFrameIntervalNs) {
             updatePhonePreview(image, previewRotationDegrees)

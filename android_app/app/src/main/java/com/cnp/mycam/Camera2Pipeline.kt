@@ -16,9 +16,9 @@ import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.view.Surface
 import android.util.Log
 import android.util.Size
-import android.view.Surface
 import androidx.core.content.ContextCompat
 import kotlin.math.max
 import kotlin.math.min
@@ -40,7 +40,8 @@ class Camera2Pipeline(
     private var cameraDevice: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
-    private var encoder: SurfaceH264Encoder? = null
+    private var encoder: GlH264Encoder? = null
+    private var cameraInputSurface: Surface? = null
     private var requestBuilder: CaptureRequest.Builder? = null
     private var characteristics: CameraCharacteristics? = null
     private var activeArray: Rect? = null
@@ -60,6 +61,7 @@ class Camera2Pipeline(
         bitRate: Int,
         previewWidth: Int,
         previewHeight: Int,
+        portraitMode: Boolean,
         initialZoomRatio: Float,
     ) {
         stop()
@@ -86,7 +88,21 @@ class Camera2Pipeline(
             sensorOrientation = selectedCharacteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
             zoomRatio = zoomRatio.coerceIn(1f, maxZoomRatio)
 
-            encoder = SurfaceH264Encoder(width, height, streamFps, bitRate, chunkStore).also { it.start() }
+            val cameraWidth = max(width, height)
+            val cameraHeight = min(width, height)
+            val encoderRotationDegrees = if (portraitMode) 90 else 0
+            val glEncoder = GlH264Encoder(
+                outputWidth = width,
+                outputHeight = height,
+                cameraWidth = cameraWidth,
+                cameraHeight = cameraHeight,
+                fps = streamFps,
+                bitRate = bitRate,
+                rotationDegrees = encoderRotationDegrees,
+                chunkStore = chunkStore,
+            )
+            cameraInputSurface = glEncoder.start()
+            encoder = glEncoder
             imageReader = ImageReader.newInstance(previewWidth, previewHeight, ImageFormat.YUV_420_888, 1).also { reader ->
                 reader.setOnImageAvailableListener({ availableReader ->
                     val image = availableReader.acquireLatestImage() ?: return@setOnImageAvailableListener
@@ -161,6 +177,7 @@ class Camera2Pipeline(
         } catch (_: Throwable) {
         }
         encoder = null
+        cameraInputSurface = null
         requestBuilder = null
         oldThread?.quitSafely()
     }
@@ -202,7 +219,7 @@ class Camera2Pipeline(
     }
 
     private fun createSession(device: CameraDevice, generation: Int) {
-        val encoderSurface = encoder?.inputSurface
+        val encoderSurface = cameraInputSurface
         val readerSurface = imageReader?.surface
         if (encoderSurface == null || readerSurface == null) {
             onError(IllegalStateException("카메라 출력 Surface를 만들 수 없습니다."))
