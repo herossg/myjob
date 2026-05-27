@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.ImageProxy
 import java.nio.ByteBuffer
@@ -121,10 +122,11 @@ class H264Encoder(
                 } else {
                     val isKeyFrame = containsNalType(normalized, 5)
                     val config = codecConfig
+                    val capturedAtElapsedMs = frameCapturedAtElapsedMs()
                     if (isKeyFrame && config != null) {
-                        chunkStore.offer(config + normalized, isKeyFrame = true)
+                        chunkStore.offer(config + normalized, isKeyFrame = true, capturedAtElapsedMs = capturedAtElapsedMs)
                     } else {
-                        chunkStore.offer(normalized, isKeyFrame = isKeyFrame)
+                        chunkStore.offer(normalized, isKeyFrame = isKeyFrame, capturedAtElapsedMs = capturedAtElapsedMs)
                     }
                     logEncodedFrameRate()
                 }
@@ -149,6 +151,16 @@ class H264Encoder(
         copyLumaPlane(image.planes[0], width, height, output)
         copyPlane(image.planes[1], width / 2, height / 2, output, 1)
         copyPlane(image.planes[2], width / 2, height / 2, output, 1)
+    }
+
+    private fun frameCapturedAtElapsedMs(): Long {
+        val nowMs = SystemClock.elapsedRealtime()
+        val presentationMs = bufferInfo.presentationTimeUs / 1_000L
+        return if (presentationMs > 0 && presentationMs <= nowMs + 1_000 && nowMs - presentationMs <= 10_000) {
+            presentationMs
+        } else {
+            nowMs
+        }
     }
 
     private fun writeNv12(image: ImageProxy, output: ByteBuffer) {

@@ -12,6 +12,7 @@ import android.graphics.Rect
 import android.graphics.YuvImage
 import android.media.Image
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.view.GestureDetector
 import android.view.Gravity
@@ -992,6 +993,7 @@ class MainActivity : ComponentActivity() {
     private fun buildStatusJson(): String {
         val streamResolution = currentStreamResolution
         val baseResolution = selectedResolution
+        val h264Stats = h264ChunkStore.latestStats()
         val resolutions = JSONArray()
         resolutionOptions.forEachIndexed { index, resolution ->
             resolutions.put(JSONObject().apply {
@@ -1018,6 +1020,15 @@ class MainActivity : ComponentActivity() {
             put("frontCamera", useFrontCamera)
             put("jpegMjpegEnabled", jpegMjpegEnabled)
             put("touchFocusLocked", touchFocusLocked)
+            put("phoneNowElapsedMs", SystemClock.elapsedRealtime())
+            put("phoneNowUnixMs", System.currentTimeMillis())
+            put("lastH264FrameSequence", h264Stats?.sequence ?: 0L)
+            put("lastH264FrameAgeMs", h264Stats?.ageMs ?: -1L)
+            put("lastH264FrameEncodeDelayMs", h264Stats?.encodeDelayMs ?: -1L)
+            put("lastH264FrameCapturedElapsedMs", h264Stats?.capturedAtElapsedMs ?: 0L)
+            put("lastH264FrameEncodedElapsedMs", h264Stats?.encodedAtElapsedMs ?: 0L)
+            put("lastH264FrameEncodedUnixMs", h264Stats?.encodedAtUnixMs ?: 0L)
+            put("lastH264FrameBytes", h264Stats?.sizeBytes ?: 0)
             put("resolutions", resolutions)
         }.toString()
     }

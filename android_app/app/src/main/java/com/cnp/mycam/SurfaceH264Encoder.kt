@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
@@ -110,10 +111,11 @@ class SurfaceH264Encoder(
                     } else {
                         val isKeyFrame = containsNalType(normalized, 5)
                         val config = codecConfig
+                        val capturedAtElapsedMs = frameCapturedAtElapsedMs()
                         if (isKeyFrame && config != null) {
-                            chunkStore.offer(config + normalized, isKeyFrame = true)
+                            chunkStore.offer(config + normalized, isKeyFrame = true, capturedAtElapsedMs = capturedAtElapsedMs)
                         } else {
-                            chunkStore.offer(normalized, isKeyFrame = isKeyFrame)
+                            chunkStore.offer(normalized, isKeyFrame = isKeyFrame, capturedAtElapsedMs = capturedAtElapsedMs)
                         }
                         logEncodedFrameRate()
                     }
@@ -208,6 +210,16 @@ class SurfaceH264Encoder(
             }
         }
         return false
+    }
+
+    private fun frameCapturedAtElapsedMs(): Long {
+        val nowMs = SystemClock.elapsedRealtime()
+        val presentationMs = bufferInfo.presentationTimeUs / 1_000L
+        return if (presentationMs > 0 && presentationMs <= nowMs + 1_000 && nowMs - presentationMs <= 10_000) {
+            presentationMs
+        } else {
+            nowMs
+        }
     }
 
     private fun logEncodedFrameRate() {

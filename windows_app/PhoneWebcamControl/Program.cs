@@ -79,6 +79,10 @@ internal sealed class MyCamForm : Form
     private int phoneStreamHeight = 360;
     private int virtualPreviewFailures;
     private int virtualPreviewBlackFrames;
+    private long lastLatencyEstimateMs = -1;
+    private long lastStatusRoundTripMs = -1;
+    private long lastPhoneFrameAgeMs = -1;
+    private long lastPhoneEncodeDelayMs = -1;
     private DateTime virtualPreviewDisabledUntil = DateTime.MinValue;
     private DateTime lastHttpPreviewAttempt = DateTime.MinValue;
 
@@ -683,9 +687,13 @@ internal sealed class MyCamForm : Form
     {
         try
         {
+            var stopwatch = Stopwatch.StartNew();
             var json = await http.GetStringAsync("http://127.0.0.1:8080/status");
+            stopwatch.Stop();
             var status = JsonSerializer.Deserialize<PhoneStatus>(json, JsonOptions);
             if (status == null) return;
+
+            UpdateLatencyStats(status, stopwatch.ElapsedMilliseconds);
 
             if (phoneStreamWidth != status.Width || phoneStreamHeight != status.Height)
             {
@@ -701,12 +709,48 @@ internal sealed class MyCamForm : Form
             var mode = status.JpegMjpegEnabled ? "H.264 + JPEG/MJPEG" : "H.264 Only";
             bottomLabel.Text =
                 $"ADB: {adbPath ?? "찾는 중"}   스트림: {(streamOk ? "연결됨" : "대기")}   " +
-                $"폰: {status.Width}x{status.Height} / {status.ZoomRatio:F2}x / {camera} / 초점 {focus} / {mode}";
+                $"폰: {status.Width}x{status.Height} / {status.ZoomRatio:F2}x / {camera} / 초점 {focus} / {mode}   " +
+                LatencyText();
         }
         catch
         {
             UpdateBottomText();
         }
+    }
+
+    private void UpdateLatencyStats(PhoneStatus status, long roundTripMs)
+    {
+        lastStatusRoundTripMs = roundTripMs;
+        lastPhoneFrameAgeMs = status.LastH264FrameAgeMs ?? -1;
+        lastPhoneEncodeDelayMs = status.LastH264FrameEncodeDelayMs ?? -1;
+
+        if (lastPhoneFrameAgeMs >= 0)
+        {
+            lastLatencyEstimateMs = lastPhoneFrameAgeMs + Math.Max(0, roundTripMs / 2);
+        }
+        else
+        {
+            lastLatencyEstimateMs = -1;
+        }
+    }
+
+    private string LatencyText()
+    {
+        if (lastLatencyEstimateMs < 0)
+        {
+            return "지연: 측정 중";
+        }
+
+        var text = $"지연≈{lastLatencyEstimateMs}ms";
+        if (lastPhoneEncodeDelayMs >= 0)
+        {
+            text += $" / 인코딩 {lastPhoneEncodeDelayMs}ms";
+        }
+        if (lastStatusRoundTripMs >= 0)
+        {
+            text += $" / RTT {lastStatusRoundTripMs}ms";
+        }
+        return text;
     }
 
     private void UpdateResolutionBox(PhoneStatus status)
@@ -931,7 +975,7 @@ internal sealed class MyCamForm : Form
     private void UpdateBottomText()
     {
         var mode = DecodeModeLabel(LoadDecodeMode());
-        bottomLabel.Text = $"ADB: {adbPath ?? "찾지 못함"}    스트림: {(streamOk ? "연결됨" : "대기 중")}    디코딩: {mode}";
+        bottomLabel.Text = $"ADB: {adbPath ?? "찾지 못함"}    스트림: {(streamOk ? "연결됨" : "대기 중")}    디코딩: {mode}    {LatencyText()}";
     }
 
     private void HideToTray()
@@ -1090,6 +1134,15 @@ internal sealed class PhoneStatus
     public bool FrontCamera { get; set; }
     public bool JpegMjpegEnabled { get; set; }
     public bool TouchFocusLocked { get; set; }
+    public long PhoneNowElapsedMs { get; set; }
+    public long PhoneNowUnixMs { get; set; }
+    public long LastH264FrameSequence { get; set; }
+    public long? LastH264FrameAgeMs { get; set; }
+    public long? LastH264FrameEncodeDelayMs { get; set; }
+    public long LastH264FrameCapturedElapsedMs { get; set; }
+    public long LastH264FrameEncodedElapsedMs { get; set; }
+    public long LastH264FrameEncodedUnixMs { get; set; }
+    public int LastH264FrameBytes { get; set; }
     public List<PhoneResolution> Resolutions { get; set; } = [];
 }
 

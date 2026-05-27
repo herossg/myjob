@@ -264,7 +264,7 @@ class MjpegServer(
 
             while (running.get() && !socket.isClosed) {
                 val chunk = subscription.take()
-                out.write(chunk)
+                out.write(chunk.data)
                 out.flush()
             }
         } catch (_: SocketException) {
@@ -293,8 +293,8 @@ class MjpegServer(
 
             while (running.get() && !socket.isClosed) {
                 val chunk = subscription.take()
-                out.writeInt(chunk.size)
-                out.write(chunk)
+                out.writeInt(chunk.data.size)
+                out.write(chunk.data)
                 out.flush()
             }
         } catch (_: SocketException) {
