@@ -99,7 +99,7 @@ class Camera2Pipeline(
                 fps = streamFps,
                 bitRate = bitRate,
                 rotationDegrees = encoderRotationDegrees,
-                mirrorHorizontal = portraitMode,
+                mirrorHorizontal = true,
                 chunkStore = chunkStore,
             )
             cameraInputSurface = glEncoder.start()
