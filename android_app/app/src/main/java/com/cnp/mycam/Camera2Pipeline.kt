@@ -90,7 +90,7 @@ class Camera2Pipeline(
 
             val cameraWidth = max(width, height)
             val cameraHeight = min(width, height)
-            val encoderRotationDegrees = if (portraitMode) 270 else 0
+            val encoderRotationDegrees = if (portraitMode) 90 else 0
             val glEncoder = GlH264Encoder(
                 outputWidth = width,
                 outputHeight = height,
@@ -99,6 +99,7 @@ class Camera2Pipeline(
                 fps = streamFps,
                 bitRate = bitRate,
                 rotationDegrees = encoderRotationDegrees,
+                mirrorHorizontal = portraitMode,
                 chunkStore = chunkStore,
             )
             cameraInputSurface = glEncoder.start()

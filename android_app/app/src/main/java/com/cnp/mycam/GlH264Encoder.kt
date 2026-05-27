@@ -27,6 +27,7 @@ class GlH264Encoder(
     private val fps: Int,
     private val bitRate: Int,
     private val rotationDegrees: Int,
+    private val mirrorHorizontal: Boolean,
     private val chunkStore: H264ChunkStore,
 ) {
     private val encoder = SurfaceH264Encoder(outputWidth, outputHeight, fps, bitRate, chunkStore)
@@ -52,7 +53,7 @@ class GlH264Encoder(
         -1f, 1f,
         1f, 1f,
     )
-    private val textureBuffer = floatBufferOf(*textureCoordinates(rotationDegrees))
+    private val textureBuffer = floatBufferOf(*textureCoordinates(rotationDegrees, mirrorHorizontal))
 
     fun start(): Surface {
         encoder.start()
@@ -313,7 +314,16 @@ class GlH264Encoder(
             }
         """.trimIndent()
 
-        private fun textureCoordinates(rotationDegrees: Int): FloatArray {
+        private fun textureCoordinates(rotationDegrees: Int, mirrorHorizontal: Boolean): FloatArray {
+            if (mirrorHorizontal && (((rotationDegrees % 360) + 360) % 360) == 90) {
+                return floatArrayOf(
+                    0f, 1f,
+                    0f, 0f,
+                    1f, 1f,
+                    1f, 0f,
+                )
+            }
+
             return when (((rotationDegrees % 360) + 360) % 360) {
                 90 -> floatArrayOf(
                     0f, 0f,
