@@ -90,7 +90,7 @@ class Camera2Pipeline(
 
             val cameraWidth = max(width, height)
             val cameraHeight = min(width, height)
-            val encoderRotationDegrees = 90
+            val encoderRotationDegrees = if (portraitMode) 270 else 90
             val glEncoder = GlH264Encoder(
                 outputWidth = width,
                 outputHeight = height,
