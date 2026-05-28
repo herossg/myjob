@@ -15,6 +15,7 @@ enum class MyCamIcon {
     MIRROR,
     FLASH,
     SWITCH_CAMERA,
+    ORIENTATION,
     SETTINGS,
 }
 
@@ -38,6 +39,7 @@ class MyCamIconButton(
             MyCamIcon.MIRROR -> "좌우반전"
             MyCamIcon.FLASH -> "플래시"
             MyCamIcon.SWITCH_CAMERA -> "앞뒤 카메라 전환"
+            MyCamIcon.ORIENTATION -> "가로 세로 전환"
             MyCamIcon.SETTINGS -> "설정"
         }
     }
@@ -67,6 +69,7 @@ class MyCamIconButton(
             MyCamIcon.MIRROR -> drawMirror(canvas, cx, cy, size)
             MyCamIcon.FLASH -> drawFlash(canvas, cx, cy, size)
             MyCamIcon.SWITCH_CAMERA -> drawCameraSwitch(canvas, cx, cy, size)
+            MyCamIcon.ORIENTATION -> drawOrientation(canvas, cx, cy, size)
             MyCamIcon.SETTINGS -> drawSettings(canvas, cx, cy, size)
         }
     }
@@ -118,6 +121,16 @@ class MyCamIconButton(
         val dir = if (right) 1f else -1f
         canvas.drawLine(endX, endY, endX - dir * 7f.dp(), endY - 5f.dp(), paint)
         canvas.drawLine(endX, endY, endX - dir * 7f.dp(), endY + 5f.dp(), paint)
+    }
+
+    private fun drawOrientation(canvas: Canvas, cx: Float, cy: Float, size: Float) {
+        val landscape = RectF(cx - size * 0.34f, cy - size * 0.12f, cx + size * 0.10f, cy + size * 0.16f)
+        val portrait = RectF(cx - size * 0.03f, cy - size * 0.30f, cx + size * 0.25f, cy + size * 0.24f)
+        canvas.drawRoundRect(landscape, 5f.dp(), 5f.dp(), paint)
+        canvas.drawRoundRect(portrait, 5f.dp(), 5f.dp(), paint)
+
+        drawArrow(canvas, cx - size * 0.26f, cy - size * 0.26f, cx + size * 0.12f, cy - size * 0.26f, true)
+        drawArrow(canvas, cx + size * 0.26f, cy + size * 0.30f, cx - size * 0.12f, cy + size * 0.30f, false)
     }
 
     private fun drawSettings(canvas: Canvas, cx: Float, cy: Float, size: Float) {

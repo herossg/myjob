@@ -79,6 +79,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var mirrorButton: MyCamIconButton
     private lateinit var flashButton: MyCamIconButton
     private lateinit var switchCameraButton: MyCamIconButton
+    private lateinit var orientationIconButton: MyCamIconButton
     private lateinit var settingsIconButton: MyCamIconButton
     private lateinit var resolutionButton: Button
     private lateinit var orientationButton: Button
@@ -248,6 +249,10 @@ class MainActivity : ComponentActivity() {
         switchCameraButton = MyCamIconButton(this, MyCamIcon.SWITCH_CAMERA).apply {
             setOnClickListener { toggleCamera() }
         }
+        orientationIconButton = MyCamIconButton(this, MyCamIcon.ORIENTATION).apply {
+            active = usePortraitMode
+            setOnClickListener { toggleStreamOrientation() }
+        }
         settingsIconButton = MyCamIconButton(this, MyCamIcon.SETTINGS).apply {
             setOnClickListener { openSettings() }
         }
@@ -287,12 +292,13 @@ class MainActivity : ComponentActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                leftMargin = 14
-                rightMargin = 14
+                leftMargin = 4
+                rightMargin = 4
             }
             addView(mirrorButton, itemParams)
             addView(flashButton, LinearLayout.LayoutParams(itemParams))
             addView(switchCameraButton, LinearLayout.LayoutParams(itemParams))
+            addView(orientationIconButton, LinearLayout.LayoutParams(itemParams))
             addView(settingsIconButton, LinearLayout.LayoutParams(itemParams))
         }
         updateControlButtons()
@@ -458,6 +464,7 @@ class MainActivity : ComponentActivity() {
         saveUsePortraitMode()
         orientationButton.text = orientationButtonLabel()
         resolutionButton.text = resolutionButtonLabel()
+        updateControlButtons()
         updateStatusText("방향을 변경하는 중입니다.")
         closeSettings()
         restartCameraForFixedOrientation()
@@ -802,11 +809,15 @@ class MainActivity : ComponentActivity() {
                 currentStreamResolution,
                 scaleToStream = false,
             )
+            val previewBitmap = mirrorBitmapIfNeeded(normalized)
             val previewJpeg = ByteArrayOutputStream()
-            normalized.compress(Bitmap.CompressFormat.JPEG, 85, previewJpeg)
+            previewBitmap.compress(Bitmap.CompressFormat.JPEG, 85, previewJpeg)
             phonePreviewFrameStore.update(previewJpeg.toByteArray())
             runOnUiThread {
-                phonePreviewImage.setImageBitmap(normalized)
+                phonePreviewImage.setImageBitmap(previewBitmap)
+            }
+            if (previewBitmap !== normalized) {
+                normalized.recycle()
             }
             if (normalized !== bitmap) {
                 bitmap.recycle()
@@ -833,11 +844,15 @@ class MainActivity : ComponentActivity() {
                 currentStreamResolution,
                 scaleToStream = false,
             )
+            val previewBitmap = mirrorBitmapIfNeeded(normalized)
             val previewJpeg = ByteArrayOutputStream()
-            normalized.compress(Bitmap.CompressFormat.JPEG, 85, previewJpeg)
+            previewBitmap.compress(Bitmap.CompressFormat.JPEG, 85, previewJpeg)
             phonePreviewFrameStore.update(previewJpeg.toByteArray())
             runOnUiThread {
-                phonePreviewImage.setImageBitmap(normalized)
+                phonePreviewImage.setImageBitmap(previewBitmap)
+            }
+            if (previewBitmap !== normalized) {
+                normalized.recycle()
             }
             if (normalized !== bitmap) {
                 bitmap.recycle()
@@ -896,6 +911,13 @@ class MainActivity : ComponentActivity() {
         val scaled = Bitmap.createScaledBitmap(cropped, outputWidth, outputHeight, true)
         cropped.recycle()
         return scaled
+    }
+
+    private fun mirrorBitmapIfNeeded(source: Bitmap): Bitmap {
+        if (!mirrorOutput) return source
+
+        val matrix = Matrix().apply { postScale(-1f, 1f) }
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
     private fun imageToNv21(image: ImageProxy): ByteArray {
@@ -989,6 +1011,7 @@ class MainActivity : ComponentActivity() {
         if (::mirrorButton.isInitialized) mirrorButton.active = mirrorOutput
         if (::flashButton.isInitialized) flashButton.active = flashEnabled
         if (::switchCameraButton.isInitialized) switchCameraButton.active = useFrontCamera
+        if (::orientationIconButton.isInitialized) orientationIconButton.active = usePortraitMode
     }
 
     private fun applyZoom() {

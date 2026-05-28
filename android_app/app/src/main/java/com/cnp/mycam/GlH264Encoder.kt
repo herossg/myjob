@@ -315,16 +315,7 @@ class GlH264Encoder(
         """.trimIndent()
 
         private fun textureCoordinates(rotationDegrees: Int, mirrorHorizontal: Boolean): FloatArray {
-            if (mirrorHorizontal && (((rotationDegrees % 360) + 360) % 360) == 90) {
-                return floatArrayOf(
-                    0f, 1f,
-                    0f, 0f,
-                    1f, 1f,
-                    1f, 0f,
-                )
-            }
-
-            return when (((rotationDegrees % 360) + 360) % 360) {
+            val coordinates = when (((rotationDegrees % 360) + 360) % 360) {
                 90 -> floatArrayOf(
                     0f, 0f,
                     0f, 1f,
@@ -350,6 +341,19 @@ class GlH264Encoder(
                     1f, 1f,
                 )
             }
+
+            if (!mirrorHorizontal) return coordinates
+
+            return floatArrayOf(
+                coordinates[2],
+                coordinates[3],
+                coordinates[0],
+                coordinates[1],
+                coordinates[6],
+                coordinates[7],
+                coordinates[4],
+                coordinates[5],
+            )
         }
 
         private fun floatBufferOf(vararg values: Float): FloatBuffer {
