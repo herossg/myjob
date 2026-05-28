@@ -48,6 +48,8 @@ class Camera2Pipeline(
     private var maxZoomRatio = 1f
     private var zoomRatio = 1f
     private var touchFocusLocked = false
+    private var flashEnabled = false
+    private var flashAvailable = false
     private var cameraGeneration = 0
     private var sensorOrientation = 0
     private var currentWidth = 0
@@ -62,6 +64,8 @@ class Camera2Pipeline(
         previewWidth: Int,
         previewHeight: Int,
         portraitMode: Boolean,
+        mirrorHorizontal: Boolean,
+        enableFlash: Boolean,
         initialZoomRatio: Float,
     ) {
         stop()
@@ -86,6 +90,8 @@ class Camera2Pipeline(
             maxZoomRatio = selectedCharacteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
                 ?.coerceAtLeast(1f) ?: 1f
             sensorOrientation = selectedCharacteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            flashAvailable = selectedCharacteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            flashEnabled = enableFlash && flashAvailable && !useFrontCamera
             zoomRatio = zoomRatio.coerceIn(1f, maxZoomRatio)
 
             val cameraWidth = max(width, height)
@@ -99,7 +105,7 @@ class Camera2Pipeline(
                 fps = streamFps,
                 bitRate = bitRate,
                 rotationDegrees = encoderRotationDegrees,
-                mirrorHorizontal = true,
+                mirrorHorizontal = mirrorHorizontal,
                 chunkStore = chunkStore,
             )
             cameraInputSurface = glEncoder.start()
@@ -180,6 +186,8 @@ class Camera2Pipeline(
         encoder = null
         cameraInputSurface = null
         requestBuilder = null
+        flashEnabled = false
+        flashAvailable = false
         oldThread?.quitSafely()
     }
 
@@ -191,6 +199,13 @@ class Camera2Pipeline(
         zoomRatio = ratio.coerceIn(1f, maxZoomRatio)
         updateRepeatingRequest()
         return zoomRatio
+    }
+
+    fun setFlashEnabled(enabled: Boolean): Boolean {
+        if (enabled && !flashAvailable) return false
+        flashEnabled = enabled && flashAvailable
+        updateRepeatingRequest()
+        return flashEnabled == enabled
     }
 
     fun focusAt(normalizedX: Float, normalizedY: Float) {
@@ -247,6 +262,7 @@ class Camera2Pipeline(
                             set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
                             set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
                             set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
+                            setFlashMode(this)
                         }
                         updateRepeatingRequest()
                         onStarted(1f, maxZoomRatio)
@@ -272,7 +288,15 @@ class Camera2Pipeline(
         if (!touchFocusLocked) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         }
+        setFlashMode(builder)
         submitRepeating(builder)
+    }
+
+    private fun setFlashMode(builder: CaptureRequest.Builder) {
+        builder.set(
+            CaptureRequest.FLASH_MODE,
+            if (flashEnabled && flashAvailable) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF,
+        )
     }
 
     private fun submitRepeating(builder: CaptureRequest.Builder) {

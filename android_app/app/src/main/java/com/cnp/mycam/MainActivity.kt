@@ -73,9 +73,13 @@ class MainActivity : ComponentActivity() {
     )
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var statusPanel: LinearLayout
+    private lateinit var controlsPanel: LinearLayout
     private lateinit var settingsPanel: LinearLayout
     private lateinit var statusText: TextView
-    private lateinit var settingsButton: Button
+    private lateinit var mirrorButton: MyCamIconButton
+    private lateinit var flashButton: MyCamIconButton
+    private lateinit var switchCameraButton: MyCamIconButton
+    private lateinit var settingsIconButton: MyCamIconButton
     private lateinit var resolutionButton: Button
     private lateinit var orientationButton: Button
     private lateinit var cameraButton: Button
@@ -94,6 +98,8 @@ class MainActivity : ComponentActivity() {
     private var usePortraitMode = false
     private var useFrontCamera = false
     private var jpegMjpegEnabled = false
+    private var mirrorOutput = true
+    private var flashEnabled = false
     private var selectedZoomRatio = 1f
     private var minZoomRatio = 1f
     private var maxZoomRatio = 1f
@@ -131,6 +137,8 @@ class MainActivity : ComponentActivity() {
         usePortraitMode = loadUsePortraitMode()
         useFrontCamera = loadUseFrontCamera()
         jpegMjpegEnabled = loadJpegMjpegEnabled()
+        mirrorOutput = loadMirrorOutput()
+        flashEnabled = loadFlashEnabled()
         selectedZoomRatio = loadZoomRatio()
         applyRequestedOrientation()
         cameraExecutor = Executors.newSingleThreadExecutor()
@@ -223,12 +231,24 @@ class MainActivity : ComponentActivity() {
 
         statusText = TextView(this).apply {
             textSize = 14f
-            setTextColor(0xFF111827.toInt())
-            setPadding(16, 12, 16, 8)
+            setTextColor(0xFFFFFFFF.toInt())
+            setShadowLayer(5f, 0f, 2f, 0xCC000000.toInt())
+            setPadding(16, 0, 16, 0)
             gravity = Gravity.CENTER
+            maxLines = 2
         }
-        settingsButton = Button(this).apply {
-            text = "설정"
+        mirrorButton = MyCamIconButton(this, MyCamIcon.MIRROR).apply {
+            active = mirrorOutput
+            setOnClickListener { toggleMirrorOutput() }
+        }
+        flashButton = MyCamIconButton(this, MyCamIcon.FLASH).apply {
+            active = flashEnabled
+            setOnClickListener { toggleFlash() }
+        }
+        switchCameraButton = MyCamIconButton(this, MyCamIcon.SWITCH_CAMERA).apply {
+            setOnClickListener { toggleCamera() }
+        }
+        settingsIconButton = MyCamIconButton(this, MyCamIcon.SETTINGS).apply {
             setOnClickListener { openSettings() }
         }
         resolutionButton = Button(this).apply {
@@ -249,8 +269,7 @@ class MainActivity : ComponentActivity() {
         }
         statusPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xDFFFFFFF.toInt())
-            setPadding(16, 0, 16, 24)
+            setPadding(16, 18, 16, 0)
             gravity = Gravity.CENTER
             addView(
                 statusText,
@@ -259,14 +278,17 @@ class MainActivity : ComponentActivity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ),
             )
-            addView(
-                settingsButton,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ),
-            )
         }
+        controlsPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(16, 0, 16, 22)
+            addView(mirrorButton)
+            addView(flashButton)
+            addView(switchCameraButton)
+            addView(settingsIconButton)
+        }
+        updateControlButtons()
         settingsPanel = buildSettingsPanel()
 
         val layout = FrameLayout(this).apply {
@@ -296,6 +318,14 @@ class MainActivity : ComponentActivity() {
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP,
+                ),
+            )
+            addView(
+                controlsPanel,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
                     Gravity.BOTTOM,
                 ),
             )
@@ -313,11 +343,17 @@ class MainActivity : ComponentActivity() {
 
     private fun applyBottomInsetPadding() {
         statusPanel.setOnApplyWindowInsetsListener { view, insets ->
+            val statusBarTop = insets.getInsets(WindowInsets.Type.statusBars()).top
+            view.setPadding(16, statusBarTop + 14, 16, 0)
+            insets
+        }
+        controlsPanel.setOnApplyWindowInsetsListener { view, insets ->
             val navigationBarBottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom
-            view.setPadding(16, 0, 16, navigationBarBottom + 16)
+            view.setPadding(16, 0, 16, navigationBarBottom + 18)
             insets
         }
         statusPanel.requestApplyInsets()
+        controlsPanel.requestApplyInsets()
     }
 
     private fun buildSettingsPanel(): LinearLayout {
@@ -420,6 +456,39 @@ class MainActivity : ComponentActivity() {
         restartCameraForFixedOrientation()
     }
 
+    private fun toggleMirrorOutput() {
+        mirrorOutput = !mirrorOutput
+        saveMirrorOutput()
+        updateControlButtons()
+        updateStatusText("좌우반전 설정을 적용하는 중입니다.")
+        restartCamera()
+    }
+
+    private fun toggleFlash() {
+        val next = !flashEnabled
+        if (next && useFrontCamera) {
+            flashEnabled = false
+            saveFlashEnabled()
+            updateControlButtons()
+            updateStatusText("전면 카메라에서는 플래시를 사용할 수 없습니다.")
+            return
+        }
+
+        val applied = camera2Pipeline?.setFlashEnabled(next) ?: true
+        if (!applied && next) {
+            flashEnabled = false
+            saveFlashEnabled()
+            updateControlButtons()
+            updateStatusText("이 카메라에서는 플래시를 사용할 수 없습니다.")
+            return
+        }
+
+        flashEnabled = next
+        saveFlashEnabled()
+        updateControlButtons()
+        updateStatusText("")
+    }
+
     private fun restartCameraForFixedOrientation() {
         stopCamera2Pipeline()
         applyRequestedOrientation()
@@ -452,9 +521,14 @@ class MainActivity : ComponentActivity() {
         useFrontCamera = !useFrontCamera
         saveUseFrontCamera()
         cameraButton.text = cameraButtonLabel()
+        if (useFrontCamera && flashEnabled) {
+            flashEnabled = false
+            saveFlashEnabled()
+        }
         selectedZoomRatio = 1f
         saveZoomRatio()
         resetAutoFocus()
+        updateControlButtons()
         updateStatusText()
         closeSettings()
         restartCamera()
@@ -526,6 +600,8 @@ class MainActivity : ComponentActivity() {
                 previewWidth = cpuPreviewResolution.width,
                 previewHeight = cpuPreviewResolution.height,
                 portraitMode = usePortraitMode,
+                mirrorHorizontal = mirrorOutput,
+                enableFlash = flashEnabled,
                 initialZoomRatio = selectedZoomRatio,
             )
         }
@@ -896,8 +972,16 @@ class MainActivity : ComponentActivity() {
         val cameraName = if (useFrontCamera) "전면" else "후면"
         val orientationName = if (usePortraitMode) "세로" else "가로"
         val streamMode = if (jpegMjpegEnabled) "H.264 + JPEG" else "H.264 Only"
-        val summary = "카메라: $cameraName · 방향: $orientationName · 해상도: ${currentStreamResolution.label} · 줌: ${String.format("%.2f", selectedZoomRatio)}x · 초점: $focusMode · $streamMode"
+        val mirrorMode = if (mirrorOutput) "반전 켬" else "반전 끔"
+        val flashMode = if (flashEnabled) "플래시 켬" else "플래시 끔"
+        val summary = "$cameraName · $orientationName · ${currentStreamResolution.label} · ${String.format("%.2f", selectedZoomRatio)}x · 초점 $focusMode · $mirrorMode · $flashMode · $streamMode"
         statusText.text = if (message.isBlank()) summary else "$message\n$summary"
+    }
+
+    private fun updateControlButtons() {
+        if (::mirrorButton.isInitialized) mirrorButton.active = mirrorOutput
+        if (::flashButton.isInitialized) flashButton.active = flashEnabled
+        if (::switchCameraButton.isInitialized) switchCameraButton.active = useFrontCamera
     }
 
     private fun applyZoom() {
@@ -1027,6 +1111,8 @@ class MainActivity : ComponentActivity() {
             put("frontCamera", useFrontCamera)
             put("jpegMjpegEnabled", jpegMjpegEnabled)
             put("touchFocusLocked", touchFocusLocked)
+            put("mirrorOutput", mirrorOutput)
+            put("flashEnabled", flashEnabled)
             put("phoneNowElapsedMs", SystemClock.elapsedRealtime())
             put("phoneNowUnixMs", System.currentTimeMillis())
             put("lastH264FrameSequence", h264Stats?.sequence ?: 0L)
@@ -1161,6 +1247,30 @@ class MainActivity : ComponentActivity() {
         getSharedPreferences("mycam", MODE_PRIVATE)
             .edit()
             .putBoolean("jpeg_mjpeg_enabled", jpegMjpegEnabled)
+            .apply()
+    }
+
+    private fun loadMirrorOutput(): Boolean {
+        return getSharedPreferences("mycam", MODE_PRIVATE)
+            .getBoolean("mirror_output", true)
+    }
+
+    private fun saveMirrorOutput() {
+        getSharedPreferences("mycam", MODE_PRIVATE)
+            .edit()
+            .putBoolean("mirror_output", mirrorOutput)
+            .apply()
+    }
+
+    private fun loadFlashEnabled(): Boolean {
+        return getSharedPreferences("mycam", MODE_PRIVATE)
+            .getBoolean("flash_enabled", false)
+    }
+
+    private fun saveFlashEnabled() {
+        getSharedPreferences("mycam", MODE_PRIVATE)
+            .edit()
+            .putBoolean("flash_enabled", flashEnabled)
             .apply()
     }
 
