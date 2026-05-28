@@ -283,10 +283,17 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(16, 0, 16, 22)
-            addView(mirrorButton)
-            addView(flashButton)
-            addView(switchCameraButton)
-            addView(settingsIconButton)
+            val itemParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                leftMargin = 14
+                rightMargin = 14
+            }
+            addView(mirrorButton, itemParams)
+            addView(flashButton, LinearLayout.LayoutParams(itemParams))
+            addView(switchCameraButton, LinearLayout.LayoutParams(itemParams))
+            addView(settingsIconButton, LinearLayout.LayoutParams(itemParams))
         }
         updateControlButtons()
         settingsPanel = buildSettingsPanel()

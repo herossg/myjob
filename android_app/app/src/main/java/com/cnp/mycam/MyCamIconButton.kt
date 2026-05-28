@@ -49,7 +49,7 @@ class MyCamIconButton(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val size = min(width, height).toFloat()
+        val size = min(width, height).toFloat() * 0.67f
         val cx = width / 2f
         val cy = height / 2f
         val color = if (active) Color.rgb(45, 212, 191) else Color.WHITE
@@ -59,7 +59,7 @@ class MyCamIconButton(
         paint.alpha = if (isPressed) 190 else 255
         paint.strokeCap = Paint.Cap.ROUND
         paint.strokeJoin = Paint.Join.ROUND
-        paint.strokeWidth = 3.2f.dp()
+        paint.strokeWidth = 2.4f.dp()
         paint.style = Paint.Style.STROKE
         paint.setShadowLayer(5f.dp(), 0f, 1.5f.dp(), Color.argb(180, 0, 0, 0))
 
