@@ -587,8 +587,7 @@ class MainActivity : ComponentActivity() {
         stopSurfaceEncoder()
         h264ChunkStore.resetForNewClient()
         camera2Pipeline?.stop()
-        // In landscape, the front camera's vertical sensor flip becomes horizontal after GL rotation.
-        val streamMirrorHorizontal = mirrorOutput xor (useFrontCamera && !usePortraitMode)
+        val streamMirrorHorizontal = effectiveStreamMirrorHorizontal()
         camera2Pipeline = Camera2Pipeline(
             context = this,
             chunkStore = h264ChunkStore,
@@ -917,12 +916,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun transformPreviewBitmapIfNeeded(source: Bitmap): Bitmap {
-        val scaleX = if (mirrorOutput) -1f else 1f
+        val scaleX = if (effectivePreviewMirrorHorizontal()) -1f else 1f
         val scaleY = if (useFrontCamera) -1f else 1f
         if (scaleX == 1f && scaleY == 1f) return source
 
         val matrix = Matrix().apply { postScale(scaleX, scaleY) }
         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    }
+
+    private fun effectivePreviewMirrorHorizontal(): Boolean {
+        return mirrorOutput xor !useFrontCamera
+    }
+
+    private fun effectiveStreamMirrorHorizontal(): Boolean {
+        val rearCameraCorrection = !useFrontCamera
+        val frontLandscapeCorrection = useFrontCamera && !usePortraitMode
+        return mirrorOutput xor rearCameraCorrection xor frontLandscapeCorrection
     }
 
     private fun imageToNv21(image: ImageProxy): ByteArray {
