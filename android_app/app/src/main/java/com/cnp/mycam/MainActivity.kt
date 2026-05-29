@@ -809,7 +809,7 @@ class MainActivity : ComponentActivity() {
                 currentStreamResolution,
                 scaleToStream = false,
             )
-            val previewBitmap = mirrorBitmapIfNeeded(normalized)
+            val previewBitmap = transformPreviewBitmapIfNeeded(normalized)
             val previewJpeg = ByteArrayOutputStream()
             previewBitmap.compress(Bitmap.CompressFormat.JPEG, 85, previewJpeg)
             phonePreviewFrameStore.update(previewJpeg.toByteArray())
@@ -844,7 +844,7 @@ class MainActivity : ComponentActivity() {
                 currentStreamResolution,
                 scaleToStream = false,
             )
-            val previewBitmap = mirrorBitmapIfNeeded(normalized)
+            val previewBitmap = transformPreviewBitmapIfNeeded(normalized)
             val previewJpeg = ByteArrayOutputStream()
             previewBitmap.compress(Bitmap.CompressFormat.JPEG, 85, previewJpeg)
             phonePreviewFrameStore.update(previewJpeg.toByteArray())
@@ -913,10 +913,12 @@ class MainActivity : ComponentActivity() {
         return scaled
     }
 
-    private fun mirrorBitmapIfNeeded(source: Bitmap): Bitmap {
-        if (!mirrorOutput) return source
+    private fun transformPreviewBitmapIfNeeded(source: Bitmap): Bitmap {
+        val scaleX = if (mirrorOutput) -1f else 1f
+        val scaleY = if (useFrontCamera) -1f else 1f
+        if (scaleX == 1f && scaleY == 1f) return source
 
-        val matrix = Matrix().apply { postScale(-1f, 1f) }
+        val matrix = Matrix().apply { postScale(scaleX, scaleY) }
         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
