@@ -916,16 +916,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun transformPreviewBitmapIfNeeded(source: Bitmap): Bitmap {
-        val scaleX = if (effectivePreviewMirrorHorizontal()) -1f else 1f
+        val scaleX = if (mirrorOutput) -1f else 1f
         val scaleY = if (useFrontCamera) -1f else 1f
         if (scaleX == 1f && scaleY == 1f) return source
 
         val matrix = Matrix().apply { postScale(scaleX, scaleY) }
         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
-    }
-
-    private fun effectivePreviewMirrorHorizontal(): Boolean {
-        return mirrorOutput xor !useFrontCamera
     }
 
     private fun effectiveStreamMirrorHorizontal(): Boolean {
