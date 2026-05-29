@@ -586,6 +586,8 @@ class MainActivity : ComponentActivity() {
         stopSurfaceEncoder()
         h264ChunkStore.resetForNewClient()
         camera2Pipeline?.stop()
+        // In landscape, the front camera's vertical sensor flip becomes horizontal after GL rotation.
+        val streamMirrorHorizontal = mirrorOutput xor (useFrontCamera && !usePortraitMode)
         camera2Pipeline = Camera2Pipeline(
             context = this,
             chunkStore = h264ChunkStore,
@@ -614,7 +616,7 @@ class MainActivity : ComponentActivity() {
                 previewWidth = cpuPreviewResolution.width,
                 previewHeight = cpuPreviewResolution.height,
                 portraitMode = usePortraitMode,
-                mirrorHorizontal = mirrorOutput,
+                mirrorHorizontal = streamMirrorHorizontal,
                 enableFlash = flashEnabled,
                 initialZoomRatio = selectedZoomRatio,
             )
