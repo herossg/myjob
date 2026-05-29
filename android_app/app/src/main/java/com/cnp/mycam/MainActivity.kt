@@ -99,7 +99,7 @@ class MainActivity : ComponentActivity() {
     private var usePortraitMode = false
     private var useFrontCamera = false
     private var jpegMjpegEnabled = false
-    private var mirrorOutput = true
+    private var mirrorOutput = false
     private var flashEnabled = false
     private var selectedZoomRatio = 1f
     private var minZoomRatio = 1f
@@ -534,6 +534,7 @@ class MainActivity : ComponentActivity() {
     private fun toggleCamera() {
         useFrontCamera = !useFrontCamera
         saveUseFrontCamera()
+        mirrorOutput = loadMirrorOutput()
         cameraButton.text = cameraButtonLabel()
         if (useFrontCamera && flashEnabled) {
             flashEnabled = false
@@ -1164,7 +1165,9 @@ class MainActivity : ComponentActivity() {
         if (useFrontCamera) {
             useFrontCamera = false
             saveUseFrontCamera()
+            mirrorOutput = loadMirrorOutput()
             cameraButton.text = cameraButtonLabel()
+            updateControlButtons()
             updateStatusText("전면 카메라를 사용할 수 없어 후면으로 되돌렸습니다.")
             startCamera()
             return
@@ -1285,15 +1288,33 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadMirrorOutput(): Boolean {
-        return getSharedPreferences("mycam", MODE_PRIVATE)
-            .getBoolean("mirror_output", true)
+        val preferences = getSharedPreferences("mycam", MODE_PRIVATE)
+        val key = mirrorPreferenceKey()
+        if (preferences.contains(key)) {
+            return preferences.getBoolean(key, defaultMirrorOutput())
+        }
+
+        // Keep the old single mirror preference only for the front camera.
+        // The rear camera should start in its natural, non-mirrored direction.
+        if (useFrontCamera && preferences.contains("mirror_output")) {
+            return preferences.getBoolean("mirror_output", defaultMirrorOutput())
+        }
+        return defaultMirrorOutput()
     }
 
     private fun saveMirrorOutput() {
         getSharedPreferences("mycam", MODE_PRIVATE)
             .edit()
-            .putBoolean("mirror_output", mirrorOutput)
+            .putBoolean(mirrorPreferenceKey(), mirrorOutput)
             .apply()
+    }
+
+    private fun mirrorPreferenceKey(): String {
+        return if (useFrontCamera) "mirror_output_front" else "mirror_output_back"
+    }
+
+    private fun defaultMirrorOutput(): Boolean {
+        return useFrontCamera
     }
 
     private fun loadFlashEnabled(): Boolean {
