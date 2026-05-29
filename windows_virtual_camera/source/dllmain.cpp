@@ -184,6 +184,43 @@ HRESULT CreateNv12MediaType(UINT32 width, UINT32 height, IMFMediaType** mediaTyp
     return S_OK;
 }
 
+HRESULT CreateYuy2MediaType(UINT32 width, UINT32 height, IMFMediaType** mediaType) {
+    if (mediaType == nullptr) {
+        return E_POINTER;
+    }
+    *mediaType = nullptr;
+
+    ComPtr<IMFMediaType> type;
+    HRESULT hr = MFCreateMediaType(&type);
+    if (FAILED(hr)) return hr;
+
+    hr = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    if (FAILED(hr)) return hr;
+    hr = type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_YUY2);
+    if (FAILED(hr)) return hr;
+    hr = type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    if (FAILED(hr)) return hr;
+    hr = type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
+    if (FAILED(hr)) return hr;
+    hr = type->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE);
+    if (FAILED(hr)) return hr;
+    hr = MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, width, height);
+    if (FAILED(hr)) return hr;
+    hr = MFSetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, kFps, 1);
+    if (FAILED(hr)) return hr;
+    hr = MFSetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    if (FAILED(hr)) return hr;
+    hr = type->SetUINT32(MF_MT_DEFAULT_STRIDE, width * 2);
+    if (FAILED(hr)) return hr;
+    hr = type->SetUINT32(MF_MT_AVG_BITRATE, width * height * 16 * kFps);
+    if (FAILED(hr)) return hr;
+    hr = type->SetUINT32(MF_MT_SAMPLE_SIZE, Yuy2Bytes(width, height));
+    if (FAILED(hr)) return hr;
+
+    *mediaType = type.Detach();
+    return S_OK;
+}
+
 HRESULT SetCameraStreamAttributes(IMFAttributes* attributes, DWORD streamId, REFGUID category) {
     if (attributes == nullptr) return E_INVALIDARG;
     HRESULT hr = attributes->SetGUID(MF_DEVICESTREAM_STREAM_CATEGORY, category);
@@ -1558,8 +1595,11 @@ public:
                 requestedHeight = mediaHeight;
             }
         }
-        subtype = MFVideoFormat_NV12;
-        outputBytes = Nv12Bytes(requestedWidth, requestedHeight);
+        const bool outputYuy2 = subtype == MFVideoFormat_YUY2;
+        if (subtype != MFVideoFormat_NV12 && !outputYuy2) {
+            subtype = MFVideoFormat_NV12;
+        }
+        outputBytes = outputYuy2 ? Yuy2Bytes(requestedWidth, requestedHeight) : Nv12Bytes(requestedWidth, requestedHeight);
 
         hr = MFCreateSample(&sample);
         if (FAILED(hr)) return hr;
@@ -1632,6 +1672,14 @@ public:
 
         const auto sampleStart = std::chrono::steady_clock::now();
         DWORD h264FrameAgeMs = 0;
+        const DWORD nv12OutputBytes = Nv12Bytes(requestedWidth, requestedHeight);
+        BYTE* nv12Destination = data;
+        if (outputYuy2) {
+            if (nv12OutputBuffer_.size() != nv12OutputBytes) {
+                nv12OutputBuffer_.resize(nv12OutputBytes);
+            }
+            nv12Destination = nv12OutputBuffer_.data();
+        }
         const DWORD maxSourceBytes = Nv12Bytes(4096, 2304);
         if (sourceFrameBuffer_.size() != maxSourceBytes) {
             sourceFrameBuffer_.resize(maxSourceBytes);
@@ -1641,8 +1689,8 @@ public:
         bool copiedH264Directly = false;
         const auto waitStart = std::chrono::steady_clock::now();
         bool usedH264Frame = H264Receiver::Instance().WaitForLatestFrameForRequest(
-            data,
-            outputBytes,
+            nv12Destination,
+            nv12OutputBytes,
             sourceFrameBuffer_.data(),
             static_cast<DWORD>(sourceFrameBuffer_.size()),
             requestedWidth,
@@ -1675,13 +1723,16 @@ public:
                 sourceFrameBuffer_.data(),
                 sourceWidth,
                 sourceHeight,
-                data,
-                outputBytes,
+                nv12Destination,
+                nv12OutputBytes,
                 requestedWidth,
                 requestedHeight);
         } else {
-            ScaleNv12(sourceFrameBuffer_.data(), sourceWidth, visibleSourceHeight, data, requestedWidth, requestedHeight);
+            ScaleNv12(sourceFrameBuffer_.data(), sourceWidth, visibleSourceHeight, nv12Destination, requestedWidth, requestedHeight);
             scaledFrame = true;
+        }
+        if (outputYuy2) {
+            Nv12ToYuy2(nv12Destination, data, requestedWidth, requestedHeight);
         }
         const auto transformEnd = std::chrono::steady_clock::now();
         hr = buffer->Unlock();
@@ -1734,7 +1785,7 @@ public:
                 frameIndex_,
                 fps,
                 usedH264Frame ? L"h264" : (usedPhoneFrame ? L"mjpeg" : L"fallback"),
-                L"NV12",
+                outputYuy2 ? L"YUY2" : L"NV12",
                 usedH264Frame ? h264FrameAgeMs : 0,
                 sampleMs,
                 waitMs,
@@ -1799,6 +1850,7 @@ private:
     UINT64 lastH264FrameSequence_ = 0;
     std::chrono::steady_clock::time_point lastSampleLogTime_{};
     std::vector<BYTE> sourceFrameBuffer_;
+    std::vector<BYTE> nv12OutputBuffer_;
     long long sampleMicrosAccum_ = 0;
     long long sampleWaitMicrosAccum_ = 0;
     long long sampleTransformMicrosAccum_ = 0;
@@ -1818,16 +1870,34 @@ public:
 
     HRESULT Initialize() {
         ComPtr<IMFMediaType> nv12_640;
+        ComPtr<IMFMediaType> yuy2_640;
+        ComPtr<IMFMediaType> nv12_640_480;
+        ComPtr<IMFMediaType> yuy2_640_480;
         ComPtr<IMFMediaType> nv12_960;
+        ComPtr<IMFMediaType> yuy2_960;
         ComPtr<IMFMediaType> nv12_1280;
+        ComPtr<IMFMediaType> yuy2_1280;
         ComPtr<IMFMediaType> nv12_1920;
+        ComPtr<IMFMediaType> yuy2_1920;
         HRESULT hr = CreateNv12MediaType(640, 360, &nv12_640);
+        if (FAILED(hr)) return hr;
+        hr = CreateYuy2MediaType(640, 360, &yuy2_640);
+        if (FAILED(hr)) return hr;
+        hr = CreateNv12MediaType(640, 480, &nv12_640_480);
+        if (FAILED(hr)) return hr;
+        hr = CreateYuy2MediaType(640, 480, &yuy2_640_480);
         if (FAILED(hr)) return hr;
         hr = CreateNv12MediaType(960, 540, &nv12_960);
         if (FAILED(hr)) return hr;
+        hr = CreateYuy2MediaType(960, 540, &yuy2_960);
+        if (FAILED(hr)) return hr;
         hr = CreateNv12MediaType(1280, 720, &nv12_1280);
         if (FAILED(hr)) return hr;
+        hr = CreateYuy2MediaType(1280, 720, &yuy2_1280);
+        if (FAILED(hr)) return hr;
         hr = CreateNv12MediaType(1920, 1080, &nv12_1920);
+        if (FAILED(hr)) return hr;
+        hr = CreateYuy2MediaType(1920, 1080, &yuy2_1920);
         if (FAILED(hr)) return hr;
         hr = CreateSourceAttributes(&sourceAttributes_);
         if (FAILED(hr)) return hr;
@@ -1842,9 +1912,15 @@ public:
 
         IMFMediaType* mediaTypes[] = {
             nv12_640.Get(),
+            yuy2_640.Get(),
+            nv12_640_480.Get(),
+            yuy2_640_480.Get(),
             nv12_960.Get(),
+            yuy2_960.Get(),
             nv12_1280.Get(),
+            yuy2_1280.Get(),
             nv12_1920.Get(),
+            yuy2_1920.Get(),
         };
         DWORD mediaTypeCount = ARRAYSIZE(mediaTypes);
         ComPtr<IMFStreamDescriptor> previewDescriptor;
