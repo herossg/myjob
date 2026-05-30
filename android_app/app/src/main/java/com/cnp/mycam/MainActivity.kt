@@ -666,7 +666,7 @@ class MainActivity : ComponentActivity() {
                 phonePreviewSurface = phonePreviewSurface,
                 phonePreviewWidth = gpuPreviewWidth,
                 phonePreviewHeight = gpuPreviewHeight,
-                phonePreviewRotationDegrees = if (usePortraitMode) 90 else 0,
+                phonePreviewRotationDegrees = phonePreviewRotationDegrees(),
                 phonePreviewMirrorHorizontal = effectivePreviewMirrorHorizontal(),
                 phonePreviewMirrorVertical = effectivePreviewMirrorVertical(),
                 enableImageReader = enableCpuImages,
@@ -691,15 +691,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleCamera2Image(image: Image) {
-        val previewRotationDegrees = if (usePortraitMode) 90 else 0
+        val phonePreviewRotationDegrees = phonePreviewRotationDegrees()
+        val jpegRotationDegrees = if (usePortraitMode) 90 else 0
         val now = System.nanoTime()
         val useCpuPhonePreview = gpuPreviewSurface?.isValid != true || gpuPreviewWidth <= 0 || gpuPreviewHeight <= 0
         if (useCpuPhonePreview && now - lastPhonePreviewAtNs >= phonePreviewFrameIntervalNs) {
-            updatePhonePreview(image, previewRotationDegrees)
+            updatePhonePreview(image, phonePreviewRotationDegrees)
             lastPhonePreviewAtNs = now
         }
         if (jpegMjpegEnabled && now - lastJpegAtNs >= jpegFrameIntervalNs) {
-            updateJpegFrame(image, previewRotationDegrees)
+            updateJpegFrame(image, jpegRotationDegrees)
             lastJpegAtNs = now
         }
     }
@@ -984,6 +985,10 @@ class MainActivity : ComponentActivity() {
 
     private fun effectivePreviewMirrorVertical(): Boolean {
         return false
+    }
+
+    private fun phonePreviewRotationDegrees(): Int {
+        return if (useFrontCamera) 90 else 270
     }
 
     private fun effectiveStreamMirrorHorizontal(): Boolean {
