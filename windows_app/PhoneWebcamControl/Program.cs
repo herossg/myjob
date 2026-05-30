@@ -371,6 +371,8 @@ internal sealed class MyCamForm : Form
 
     private async Task RefreshPreviewAsync()
     {
+        if (installing) return;
+
         if (TryRefreshDirectH264Preview())
         {
             return;
@@ -492,6 +494,29 @@ internal sealed class MyCamForm : Form
         directPreviewTask = Task.Run(() => DirectPreviewLoop(token), token);
     }
 
+    private void StopDirectPreviewWorker()
+    {
+        directPreviewCancel?.Cancel();
+        try
+        {
+            directPreviewTask?.Wait(500);
+        }
+        catch
+        {
+        }
+
+        directPreviewCancel?.Dispose();
+        directPreviewCancel = null;
+        directPreviewTask = null;
+
+        lock (directPreviewLock)
+        {
+            directPreviewBitmap?.Dispose();
+            directPreviewBitmap = null;
+            directPreviewAt = DateTime.MinValue;
+        }
+    }
+
     private void DirectPreviewLoop(CancellationToken token)
     {
         while (!token.IsCancellationRequested)
@@ -603,21 +628,32 @@ internal sealed class MyCamForm : Form
     private void DisposePreviewCapture()
     {
         previewTimer.Stop();
-        directPreviewCancel?.Cancel();
-        try
-        {
-            directPreviewTask?.Wait(300);
-        }
-        catch
-        {
-        }
-        lock (directPreviewLock)
-        {
-            directPreviewBitmap?.Dispose();
-            directPreviewBitmap = null;
-        }
+        StopDirectPreviewWorker();
         ResetVirtualPreviewCapture();
         virtualPreviewFrame.Dispose();
+    }
+
+    private async Task PausePreviewForDriverInstallAsync()
+    {
+        previewTimer.Stop();
+        StopDirectPreviewWorker();
+        ResetVirtualPreviewCapture();
+
+        var old = previewBox.Image;
+        previewBox.Image = null;
+        old?.Dispose();
+        previewOverlay.Visible = true;
+        SetStatus("드라이버 설치를 위해 MyCam 미리보기를 잠시 중지했습니다.", true);
+        await Task.Delay(500);
+    }
+
+    private void ResumePreviewAfterDriverInstall()
+    {
+        if (!previewTimer.Enabled)
+        {
+            previewTimer.Start();
+        }
+        StartDirectPreviewWorker();
     }
 
     private async Task<byte[]> GetPreviewJpegAsync()
@@ -857,6 +893,8 @@ internal sealed class MyCamForm : Form
         installing = true;
         try
         {
+            await PausePreviewForDriverInstallAsync();
+
             var root = FindComponentRoot();
             var script = Path.Combine(root, "windows_virtual_camera", "x64", "Debug", "PhoneWebcamRegistrar.exe");
             if (!File.Exists(script))
@@ -903,6 +941,7 @@ internal sealed class MyCamForm : Form
         finally
         {
             installing = false;
+            ResumePreviewAfterDriverInstall();
         }
     }
 
