@@ -980,7 +980,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun effectivePreviewMirrorHorizontal(): Boolean {
-        return mirrorOutput xor useFrontCamera
+        return !mirrorOutput
     }
 
     private fun effectivePreviewMirrorVertical(): Boolean {
