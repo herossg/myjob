@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Net;
@@ -26,7 +27,7 @@ internal static class Program
 
 internal sealed class MyCamForm : Form
 {
-    private const string DriverVersion = "mycam-2026-05-30-obs-yuy2-1";
+    private const string DriverVersion = "mycam-2026-05-31-native-installer-1";
     private static readonly string InstallDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "PhoneWebcam");
@@ -857,28 +858,43 @@ internal sealed class MyCamForm : Form
         try
         {
             var root = FindComponentRoot();
-            var script = Path.Combine(root, "windows_virtual_camera", "reset_virtual_camera.ps1");
+            var script = Path.Combine(root, "windows_virtual_camera", "x64", "Debug", "PhoneWebcamRegistrar.exe");
             if (!File.Exists(script))
             {
                 MessageBox.Show(this, $"설치 스크립트를 찾지 못했습니다.\n\n{script}", "MyCam");
                 return;
             }
 
-            var args = $"-ExecutionPolicy Bypass -File \"{script}\"";
-            var startInfo = new ProcessStartInfo("powershell", args)
+            var startInfo = new ProcessStartInfo(script, "install-system")
             {
                 Verb = "runas",
                 UseShellExecute = true,
-                WorkingDirectory = root,
+                WorkingDirectory = Path.GetDirectoryName(script) ?? root,
             };
             using var process = Process.Start(startInfo);
-            if (process != null)
+            if (process == null)
             {
-                await process.WaitForExitAsync();
+                MessageBox.Show(this, "드라이버 설치 프로그램을 실행하지 못했습니다.", "MyCam");
+                return;
+            }
+            await process.WaitForExitAsync();
+            if (process.ExitCode != 0)
+            {
+                MessageBox.Show(
+                    this,
+                    "드라이버 설치/복구가 완료되지 않았습니다.\n\nWindows 카메라 앱, OBS, Zoom, MyCam 미리보기를 모두 닫고 다시 시도하세요.",
+                    "MyCam",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
             }
 
             File.WriteAllText(versionPath, DriverVersion, Encoding.UTF8);
             MessageBox.Show(this, "MyCam 가상 카메라 설치/복구가 완료되었습니다.", "MyCam");
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            MessageBox.Show(this, "관리자 권한 요청이 취소되어 드라이버 설치를 중단했습니다.", "MyCam");
         }
         catch (Exception ex)
         {

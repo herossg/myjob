@@ -5,8 +5,11 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <iostream>
 #include <string>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -17,6 +20,8 @@ namespace {
 constexpr wchar_t kPhoneWebcamSourceClsid[] = L"{8C58A8F1-17F1-4E91-8E4F-9A9D8A29F43B}";
 constexpr wchar_t kFriendlyName[] = L"MyCam";
 constexpr wchar_t kLegacyFriendlyName[] = L"Phone Webcam";
+constexpr wchar_t kInstalledDir[] = L"PhoneWebcam";
+constexpr wchar_t kSourceDllName[] = L"PhoneWebcamSource.dll";
 
 const DEVPROPKEY DEVPKEY_DeviceInterface_VCamCreate_SourceId = {
     {0x6ac1fbf7, 0x45f7, 0x4e06, {0xbd, 0xa7, 0xf8, 0x17, 0xeb, 0xfa, 0x04, 0xd1}},
@@ -36,6 +41,9 @@ void PrintUsage() {
         << u8"PhoneWebcamRegistrar\n\n"
         << u8"사용법:\n"
         << u8"  PhoneWebcamRegistrar.exe status\n"
+        << u8"  PhoneWebcamRegistrar.exe install-system\n"
+        << u8"  PhoneWebcamRegistrar.exe install-all-users\n"
+        << u8"  PhoneWebcamRegistrar.exe uninstall-system\n"
         << u8"  PhoneWebcamRegistrar.exe register-user\n"
         << u8"  PhoneWebcamRegistrar.exe register-system\n"
         << u8"  PhoneWebcamRegistrar.exe register-all-users\n"
@@ -223,6 +231,193 @@ int RemoveAllCameras() {
     return 0;
 }
 
+std::filesystem::path ExecutableDirectory() {
+    std::vector<wchar_t> buffer(MAX_PATH);
+    DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    while (length == buffer.size()) {
+        buffer.resize(buffer.size() * 2);
+        length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    }
+    if (length == 0) {
+        return std::filesystem::current_path();
+    }
+    return std::filesystem::path(std::wstring(buffer.data(), length)).parent_path();
+}
+
+std::filesystem::path ProgramDataDirectory() {
+    std::vector<wchar_t> buffer(32768);
+    DWORD length = GetEnvironmentVariableW(L"ProgramData", buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length >= buffer.size()) {
+        return L"C:\\ProgramData";
+    }
+    return std::filesystem::path(std::wstring(buffer.data(), length));
+}
+
+void StopServiceIfRunning(const wchar_t* serviceName) {
+    SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (manager == nullptr) return;
+
+    SC_HANDLE service = OpenServiceW(manager, serviceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (service == nullptr) {
+        CloseServiceHandle(manager);
+        return;
+    }
+
+    SERVICE_STATUS_PROCESS status{};
+    DWORD bytesNeeded = 0;
+    if (QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&status), sizeof(status), &bytesNeeded) &&
+        status.dwCurrentState != SERVICE_STOPPED &&
+        status.dwCurrentState != SERVICE_STOP_PENDING) {
+        SERVICE_STATUS stopStatus{};
+        ControlService(service, SERVICE_CONTROL_STOP, &stopStatus);
+    }
+
+    for (int i = 0; i < 50; ++i) {
+        if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&status), sizeof(status), &bytesNeeded)) {
+            break;
+        }
+        if (status.dwCurrentState == SERVICE_STOPPED) {
+            break;
+        }
+        Sleep(100);
+    }
+
+    CloseServiceHandle(service);
+    CloseServiceHandle(manager);
+}
+
+void RunHiddenCommand(const std::wstring& commandLine) {
+    std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
+    mutableCommand.push_back(L'\0');
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        return;
+    }
+
+    WaitForSingleObject(process.hProcess, 15000);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+}
+
+int SetRegistryString(HKEY key, const wchar_t* valueName, const std::wstring& value) {
+    const DWORD bytes = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
+    LONG result = RegSetValueExW(key, valueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()), bytes);
+    if (result != ERROR_SUCCESS) {
+        std::cerr << "Registry write failed: " << result << "\n";
+        return 1;
+    }
+    return 0;
+}
+
+int RegisterComServerMachine(const std::filesystem::path& installedDll) {
+    std::wstring clsidPath = std::wstring(L"Software\\Classes\\CLSID\\") + kPhoneWebcamSourceClsid;
+
+    HKEY clsidKey = nullptr;
+    LONG result = RegCreateKeyExW(
+        HKEY_LOCAL_MACHINE,
+        clsidPath.c_str(),
+        0,
+        nullptr,
+        REG_OPTION_NON_VOLATILE,
+        KEY_WRITE | KEY_WOW64_64KEY,
+        nullptr,
+        &clsidKey,
+        nullptr);
+    if (result != ERROR_SUCCESS) {
+        std::cerr << "COM CLSID registry key creation failed: " << result << "\n";
+        return 1;
+    }
+
+    int failed = SetRegistryString(clsidKey, nullptr, L"MyCam Media Source");
+    HKEY inprocKey = nullptr;
+    result = RegCreateKeyExW(
+        clsidKey,
+        L"InprocServer32",
+        0,
+        nullptr,
+        REG_OPTION_NON_VOLATILE,
+        KEY_WRITE | KEY_WOW64_64KEY,
+        nullptr,
+        &inprocKey,
+        nullptr);
+    if (result != ERROR_SUCCESS) {
+        RegCloseKey(clsidKey);
+        std::cerr << "COM InprocServer32 registry key creation failed: " << result << "\n";
+        return 1;
+    }
+
+    failed |= SetRegistryString(inprocKey, nullptr, installedDll.wstring());
+    failed |= SetRegistryString(inprocKey, L"ThreadingModel", L"Both");
+
+    RegCloseKey(inprocKey);
+    RegCloseKey(clsidKey);
+    return failed ? 1 : 0;
+}
+
+int UnregisterComServerMachine() {
+    std::wstring clsidPath = std::wstring(L"Software\\Classes\\CLSID\\") + kPhoneWebcamSourceClsid;
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, clsidPath.c_str());
+    return 0;
+}
+
+int InstallComServerMachine() {
+    const auto sourceDll = ExecutableDirectory() / kSourceDllName;
+    if (!std::filesystem::exists(sourceDll)) {
+        std::wcerr << L"PhoneWebcamSource.dll not found: " << sourceDll.wstring() << L"\n";
+        return 1;
+    }
+
+    const auto installDir = ProgramDataDirectory() / kInstalledDir;
+    std::error_code error;
+    std::filesystem::create_directories(installDir, error);
+    if (error) {
+        std::wcerr << L"Install directory creation failed: " << installDir.wstring() << L"\n";
+        return 1;
+    }
+
+    StopServiceIfRunning(L"FrameServer");
+    StopServiceIfRunning(L"FrameServerMonitor");
+
+    const auto installedDll = installDir / kSourceDllName;
+    if (!CopyFileW(sourceDll.c_str(), installedDll.c_str(), FALSE)) {
+        std::cerr << "PhoneWebcamSource.dll copy failed: " << GetLastError() << "\n";
+        std::cerr << "Close Windows Camera, OBS, Zoom, and MyCam preview, then try again.\n";
+        return 1;
+    }
+
+    const auto aclCommand =
+        L"icacls.exe \"" + installDir.wstring() +
+        L"\" /grant \"*S-1-5-11:(OI)(CI)M\" \"*S-1-5-19:(OI)(CI)M\" \"*S-1-5-20:(OI)(CI)M\"";
+    RunHiddenCommand(aclCommand);
+
+    DeleteFileW((installDir / L"source.log").c_str());
+
+    if (RegisterComServerMachine(installedDll) != 0) {
+        return 1;
+    }
+
+    std::wcout << L"PhoneWebcamSource.dll installed: " << installedDll.wstring() << L"\n";
+    return 0;
+}
+
+int InstallVirtualCamera(MFVirtualCameraAccess access) {
+    int result = InstallComServerMachine();
+    if (result != 0) return result;
+    RemoveAllCameras();
+    return RegisterCamera(MFVirtualCameraLifetime_System, access);
+}
+
+int UninstallVirtualCamera() {
+    RemoveAllCameras();
+    UnregisterComServerMachine();
+    return 0;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -250,6 +445,12 @@ int wmain(int argc, wchar_t* argv[]) {
     int result = 1;
     if (command == L"status") {
         result = PrintStatus();
+    } else if (command == L"install-system") {
+        result = InstallVirtualCamera(MFVirtualCameraAccess_CurrentUser);
+    } else if (command == L"install-all-users") {
+        result = InstallVirtualCamera(MFVirtualCameraAccess_AllUsers);
+    } else if (command == L"uninstall-system") {
+        result = UninstallVirtualCamera();
     } else if (command == L"register-user") {
         result = RegisterCamera(MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_CurrentUser);
     } else if (command == L"register-system") {

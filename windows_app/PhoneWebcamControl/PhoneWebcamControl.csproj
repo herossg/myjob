@@ -14,7 +14,6 @@
   <ItemGroup>
     <Content Include="..\..\windows_virtual_camera\x64\Debug\PhoneWebcamSource.dll" Link="windows_virtual_camera\x64\Debug\PhoneWebcamSource.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" Condition="Exists('..\..\windows_virtual_camera\x64\Debug\PhoneWebcamSource.dll')" />
     <Content Include="..\..\windows_virtual_camera\x64\Debug\PhoneWebcamRegistrar.exe" Link="windows_virtual_camera\x64\Debug\PhoneWebcamRegistrar.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" Condition="Exists('..\..\windows_virtual_camera\x64\Debug\PhoneWebcamRegistrar.exe')" />
-    <Content Include="..\..\windows_virtual_camera\*.ps1" Link="windows_virtual_camera\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
