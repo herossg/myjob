@@ -988,7 +988,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun phonePreviewRotationDegrees(): Int {
-        return if (useFrontCamera) 90 else 270
+        return 90
     }
 
     private fun effectiveStreamMirrorHorizontal(): Boolean {
