@@ -65,6 +65,13 @@ class Camera2Pipeline(
         previewHeight: Int,
         portraitMode: Boolean,
         mirrorHorizontal: Boolean,
+        phonePreviewSurface: Surface?,
+        phonePreviewWidth: Int,
+        phonePreviewHeight: Int,
+        phonePreviewRotationDegrees: Int,
+        phonePreviewMirrorHorizontal: Boolean,
+        phonePreviewMirrorVertical: Boolean,
+        enableImageReader: Boolean,
         enableFlash: Boolean,
         initialZoomRatio: Float,
     ) {
@@ -106,19 +113,29 @@ class Camera2Pipeline(
                 bitRate = bitRate,
                 rotationDegrees = encoderRotationDegrees,
                 mirrorHorizontal = mirrorHorizontal,
+                previewSurface = phonePreviewSurface,
+                previewWidth = phonePreviewWidth,
+                previewHeight = phonePreviewHeight,
+                previewRotationDegrees = phonePreviewRotationDegrees,
+                previewMirrorHorizontal = phonePreviewMirrorHorizontal,
+                previewMirrorVertical = phonePreviewMirrorVertical,
                 chunkStore = chunkStore,
             )
             cameraInputSurface = glEncoder.start()
             encoder = glEncoder
-            imageReader = ImageReader.newInstance(previewWidth, previewHeight, ImageFormat.YUV_420_888, 1).also { reader ->
-                reader.setOnImageAvailableListener({ availableReader ->
-                    val image = availableReader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                    try {
-                        onImage(image)
-                    } finally {
-                        image.close()
-                    }
-                }, handler)
+            imageReader = if (enableImageReader) {
+                ImageReader.newInstance(previewWidth, previewHeight, ImageFormat.YUV_420_888, 1).also { reader ->
+                    reader.setOnImageAvailableListener({ availableReader ->
+                        val image = availableReader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                        try {
+                            onImage(image)
+                        } finally {
+                            image.close()
+                        }
+                    }, handler)
+                }
+            } else {
+                null
             }
 
             cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
@@ -237,13 +254,17 @@ class Camera2Pipeline(
     private fun createSession(device: CameraDevice, generation: Int) {
         val encoderSurface = cameraInputSurface
         val readerSurface = imageReader?.surface
-        if (encoderSurface == null || readerSurface == null) {
+        if (encoderSurface == null) {
             onError(IllegalStateException("카메라 출력 Surface를 만들 수 없습니다."))
             return
         }
 
+        val outputSurfaces = mutableListOf(encoderSurface)
+        if (readerSurface != null) {
+            outputSurfaces.add(readerSurface)
+        }
         device.createCaptureSession(
-            listOf(encoderSurface, readerSurface),
+            outputSurfaces,
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(configuredSession: CameraCaptureSession) {
                     if (!isCurrentGeneration(generation)) {
@@ -254,7 +275,9 @@ class Camera2Pipeline(
                     try {
                         requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                             addTarget(encoderSurface)
-                            addTarget(readerSurface)
+                            if (readerSurface != null) {
+                                addTarget(readerSurface)
+                            }
                             set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)

@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
+import android.graphics.SurfaceTexture
 import android.graphics.YuvImage
 import android.media.Image
 import android.os.Bundle
@@ -18,6 +19,7 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -33,7 +35,6 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceRequest
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
@@ -85,7 +86,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var orientationButton: Button
     private lateinit var cameraButton: Button
     private lateinit var jpegModeButton: Button
-    private lateinit var previewView: PreviewView
+    private lateinit var previewView: TextureView
     private lateinit var phonePreviewImage: ImageView
     private lateinit var focusRing: TextView
     private lateinit var gestureDetector: GestureDetector
@@ -112,6 +113,9 @@ class MainActivity : ComponentActivity() {
     private var lastPhonePreviewAtNs = 0L
     private var lastRotation = Surface.ROTATION_0
     private var cameraGeneration = 0
+    private var gpuPreviewSurface: Surface? = null
+    private var gpuPreviewWidth = 0
+    private var gpuPreviewHeight = 0
     @Volatile
     private var isDestroying = false
 
@@ -162,6 +166,8 @@ class MainActivity : ComponentActivity() {
         h264Encoder?.stop()
         h264Encoder = null
         stopSurfaceEncoder()
+        gpuPreviewSurface?.release()
+        gpuPreviewSurface = null
         cameraExecutor.shutdown()
     }
 
@@ -208,8 +214,41 @@ class MainActivity : ComponentActivity() {
             },
         )
 
-        previewView = PreviewView(this).apply {
-            scaleType = PreviewView.ScaleType.FILL_CENTER
+        previewView = TextureView(this).apply {
+            isOpaque = true
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                    gpuPreviewSurface?.release()
+                    gpuPreviewSurface = Surface(surface)
+                    gpuPreviewWidth = width
+                    gpuPreviewHeight = height
+                    if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        restartCamera(0)
+                    }
+                }
+
+                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                    gpuPreviewWidth = width
+                    gpuPreviewHeight = height
+                    if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        restartCamera(0)
+                    }
+                }
+
+                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                    stopCamera2Pipeline()
+                    gpuPreviewSurface?.release()
+                    gpuPreviewSurface = null
+                    gpuPreviewWidth = 0
+                    gpuPreviewHeight = 0
+                    if (::phonePreviewImage.isInitialized) {
+                        phonePreviewImage.visibility = View.VISIBLE
+                    }
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+            }
             setOnTouchListener { _, event ->
                 gestureDetector.onTouchEvent(event)
                 if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
@@ -221,6 +260,7 @@ class MainActivity : ComponentActivity() {
         phonePreviewImage = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setBackgroundColor(0xFF000000.toInt())
+            visibility = View.GONE
         }
         focusRing = TextView(this).apply {
             text = "□"
@@ -587,6 +627,12 @@ class MainActivity : ComponentActivity() {
         stopSurfaceEncoder()
         h264ChunkStore.resetForNewClient()
         camera2Pipeline?.stop()
+        val phonePreviewSurface = gpuPreviewSurface?.takeIf {
+            it.isValid && gpuPreviewWidth > 0 && gpuPreviewHeight > 0
+        }
+        val useGpuPhonePreview = phonePreviewSurface != null
+        val enableCpuImages = jpegMjpegEnabled || !useGpuPhonePreview
+        phonePreviewImage.visibility = if (useGpuPhonePreview) View.GONE else View.VISIBLE
         val streamMirrorHorizontal = effectiveStreamMirrorHorizontal()
         camera2Pipeline = Camera2Pipeline(
             context = this,
@@ -617,6 +663,13 @@ class MainActivity : ComponentActivity() {
                 previewHeight = cpuPreviewResolution.height,
                 portraitMode = usePortraitMode,
                 mirrorHorizontal = streamMirrorHorizontal,
+                phonePreviewSurface = phonePreviewSurface,
+                phonePreviewWidth = gpuPreviewWidth,
+                phonePreviewHeight = gpuPreviewHeight,
+                phonePreviewRotationDegrees = if (usePortraitMode) 90 else 0,
+                phonePreviewMirrorHorizontal = effectivePreviewMirrorHorizontal(),
+                phonePreviewMirrorVertical = effectivePreviewMirrorVertical(),
+                enableImageReader = enableCpuImages,
                 enableFlash = flashEnabled,
                 initialZoomRatio = selectedZoomRatio,
             )
@@ -640,7 +693,8 @@ class MainActivity : ComponentActivity() {
     private fun handleCamera2Image(image: Image) {
         val previewRotationDegrees = if (usePortraitMode) 90 else 0
         val now = System.nanoTime()
-        if (now - lastPhonePreviewAtNs >= phonePreviewFrameIntervalNs) {
+        val useCpuPhonePreview = gpuPreviewSurface?.isValid != true || gpuPreviewWidth <= 0 || gpuPreviewHeight <= 0
+        if (useCpuPhonePreview && now - lastPhonePreviewAtNs >= phonePreviewFrameIntervalNs) {
             updatePhonePreview(image, previewRotationDegrees)
             lastPhonePreviewAtNs = now
         }
@@ -916,18 +970,25 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun transformPreviewBitmapIfNeeded(source: Bitmap): Bitmap {
-        val scaleX = if (mirrorOutput) -1f else 1f
-        val scaleY = if (useFrontCamera) -1f else 1f
+        val scaleX = if (effectivePreviewMirrorHorizontal()) -1f else 1f
+        val scaleY = if (effectivePreviewMirrorVertical()) 1f else 1f
         if (scaleX == 1f && scaleY == 1f) return source
 
         val matrix = Matrix().apply { postScale(scaleX, scaleY) }
         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
+    private fun effectivePreviewMirrorHorizontal(): Boolean {
+        return mirrorOutput xor useFrontCamera
+    }
+
+    private fun effectivePreviewMirrorVertical(): Boolean {
+        return false
+    }
+
     private fun effectiveStreamMirrorHorizontal(): Boolean {
         val rearCameraCorrection = !useFrontCamera
-        val frontLandscapeCorrection = useFrontCamera && !usePortraitMode
-        return mirrorOutput xor rearCameraCorrection xor frontLandscapeCorrection
+        return mirrorOutput xor rearCameraCorrection
     }
 
     private fun imageToNv21(image: ImageProxy): ByteArray {
@@ -1295,16 +1356,7 @@ class MainActivity : ComponentActivity() {
     private fun loadMirrorOutput(): Boolean {
         val preferences = getSharedPreferences("mycam", MODE_PRIVATE)
         val key = mirrorPreferenceKey()
-        if (preferences.contains(key)) {
-            return preferences.getBoolean(key, defaultMirrorOutput())
-        }
-
-        // Keep the old single mirror preference only for the front camera.
-        // The rear camera should start in its natural, non-mirrored direction.
-        if (useFrontCamera && preferences.contains("mirror_output")) {
-            return preferences.getBoolean("mirror_output", defaultMirrorOutput())
-        }
-        return defaultMirrorOutput()
+        return preferences.getBoolean(key, false)
     }
 
     private fun saveMirrorOutput() {
@@ -1315,11 +1367,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun mirrorPreferenceKey(): String {
-        return if (useFrontCamera) "mirror_output_front" else "mirror_output_back"
-    }
-
-    private fun defaultMirrorOutput(): Boolean {
-        return useFrontCamera
+        return if (useFrontCamera) "mirror_output_front_v2" else "mirror_output_back_v2"
     }
 
     private fun loadFlashEnabled(): Boolean {

@@ -28,6 +28,12 @@ class GlH264Encoder(
     private val bitRate: Int,
     private val rotationDegrees: Int,
     private val mirrorHorizontal: Boolean,
+    private val previewSurface: Surface?,
+    private val previewWidth: Int,
+    private val previewHeight: Int,
+    private val previewRotationDegrees: Int,
+    private val previewMirrorHorizontal: Boolean,
+    private val previewMirrorVertical: Boolean,
     private val chunkStore: H264ChunkStore,
 ) {
     private val encoder = SurfaceH264Encoder(outputWidth, outputHeight, fps, bitRate, chunkStore)
@@ -39,7 +45,8 @@ class GlH264Encoder(
     private lateinit var handler: Handler
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
-    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var previewEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var program = 0
     private var textureId = 0
     private var positionHandle = 0
@@ -53,7 +60,10 @@ class GlH264Encoder(
         -1f, 1f,
         1f, 1f,
     )
-    private val textureBuffer = floatBufferOf(*textureCoordinates(rotationDegrees, mirrorHorizontal))
+    private val encoderTextureBuffer = floatBufferOf(*textureCoordinates(rotationDegrees, mirrorHorizontal, false))
+    private val previewTextureBuffer = floatBufferOf(
+        *textureCoordinates(previewRotationDegrees, previewMirrorHorizontal, previewMirrorVertical),
+    )
 
     fun start(): Surface {
         encoder.start()
@@ -122,15 +132,24 @@ class GlH264Encoder(
         )
         check(eglContext != EGL14.EGL_NO_CONTEXT) { "EGL context를 만들 수 없습니다." }
 
-        eglSurface = EGL14.eglCreateWindowSurface(
+        encoderEglSurface = EGL14.eglCreateWindowSurface(
             eglDisplay,
             config,
             encoder.inputSurface,
             intArrayOf(EGL14.EGL_NONE),
             0,
         )
-        check(eglSurface != EGL14.EGL_NO_SURFACE) { "인코더 EGL surface를 만들 수 없습니다." }
-        makeCurrent()
+        check(encoderEglSurface != EGL14.EGL_NO_SURFACE) { "인코더 EGL surface를 만들 수 없습니다." }
+        if (previewSurface != null && previewWidth > 0 && previewHeight > 0) {
+            previewEglSurface = EGL14.eglCreateWindowSurface(
+                eglDisplay,
+                config,
+                previewSurface,
+                intArrayOf(EGL14.EGL_NONE),
+                0,
+            )
+        }
+        makeCurrent(encoderEglSurface)
 
         program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
         positionHandle = GLES20.glGetAttribLocation(program, "aPosition")
@@ -175,34 +194,43 @@ class GlH264Encoder(
         if (!running.get()) return
         val texture = surfaceTexture ?: return
         try {
-            makeCurrent()
             texture.updateTexImage()
             texture.getTransformMatrix(textureMatrix)
 
-            GLES20.glViewport(0, 0, outputWidth, outputHeight)
-            GLES20.glClearColor(0f, 0f, 0f, 1f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            GLES20.glUseProgram(program)
-
-            vertexBuffer.position(0)
-            GLES20.glEnableVertexAttribArray(positionHandle)
-            GLES20.glVertexAttribPointer(positionHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-
-            textureBuffer.position(0)
-            GLES20.glEnableVertexAttribArray(textureCoordHandle)
-            GLES20.glVertexAttribPointer(textureCoordHandle, 2, GLES20.GL_FLOAT, false, 0, textureBuffer)
-            GLES20.glUniformMatrix4fv(textureMatrixHandle, 1, false, textureMatrix, 0)
-
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
             val timestampNs = texture.timestamp.takeIf { it > 0L } ?: System.nanoTime()
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, timestampNs)
-            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+            renderToSurface(encoderEglSurface, outputWidth, outputHeight, encoderTextureBuffer)
+            EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, timestampNs)
+            EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
+
+            if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
+                renderToSurface(previewEglSurface, previewWidth, previewHeight, previewTextureBuffer)
+                EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+            }
         } catch (_: Throwable) {
             // Dropping a GL frame is safer than breaking the camera session.
         }
+    }
+
+    private fun renderToSurface(surface: EGLSurface, width: Int, height: Int, textureCoordinates: FloatBuffer) {
+        if (surface == EGL14.EGL_NO_SURFACE || width <= 0 || height <= 0) return
+        makeCurrent(surface)
+        GLES20.glViewport(0, 0, width, height)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glUseProgram(program)
+
+        vertexBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(positionHandle)
+        GLES20.glVertexAttribPointer(positionHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+        textureCoordinates.position(0)
+        GLES20.glEnableVertexAttribArray(textureCoordHandle)
+        GLES20.glVertexAttribPointer(textureCoordHandle, 2, GLES20.GL_FLOAT, false, 0, textureCoordinates)
+        GLES20.glUniformMatrix4fv(textureMatrixHandle, 1, false, textureMatrix, 0)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
 
     private fun releaseGl() {
@@ -226,9 +254,13 @@ class GlH264Encoder(
                 EGL14.EGL_NO_SURFACE,
                 EGL14.EGL_NO_CONTEXT,
             )
-            if (eglSurface != EGL14.EGL_NO_SURFACE) {
-                EGL14.eglDestroySurface(eglDisplay, eglSurface)
-                eglSurface = EGL14.EGL_NO_SURFACE
+            if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
+                previewEglSurface = EGL14.EGL_NO_SURFACE
+            }
+            if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(eglDisplay, encoderEglSurface)
+                encoderEglSurface = EGL14.EGL_NO_SURFACE
             }
             if (eglContext != EGL14.EGL_NO_CONTEXT) {
                 EGL14.eglDestroyContext(eglDisplay, eglContext)
@@ -239,8 +271,8 @@ class GlH264Encoder(
         }
     }
 
-    private fun makeCurrent() {
-        check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+    private fun makeCurrent(surface: EGLSurface) {
+        check(EGL14.eglMakeCurrent(eglDisplay, surface, surface, eglContext)) {
             "EGL context 활성화에 실패했습니다."
         }
     }
@@ -314,8 +346,12 @@ class GlH264Encoder(
             }
         """.trimIndent()
 
-        private fun textureCoordinates(rotationDegrees: Int, mirrorHorizontal: Boolean): FloatArray {
-            val coordinates = when (((rotationDegrees % 360) + 360) % 360) {
+        private fun textureCoordinates(
+            rotationDegrees: Int,
+            mirrorHorizontal: Boolean,
+            mirrorVertical: Boolean,
+        ): FloatArray {
+            var coordinates = when (((rotationDegrees % 360) + 360) % 360) {
                 90 -> floatArrayOf(
                     0f, 0f,
                     0f, 1f,
@@ -342,18 +378,31 @@ class GlH264Encoder(
                 )
             }
 
-            if (!mirrorHorizontal) return coordinates
-
-            return floatArrayOf(
-                coordinates[2],
-                coordinates[3],
-                coordinates[0],
-                coordinates[1],
-                coordinates[6],
-                coordinates[7],
-                coordinates[4],
-                coordinates[5],
-            )
+            if (mirrorHorizontal) {
+                coordinates = floatArrayOf(
+                    coordinates[2],
+                    coordinates[3],
+                    coordinates[0],
+                    coordinates[1],
+                    coordinates[6],
+                    coordinates[7],
+                    coordinates[4],
+                    coordinates[5],
+                )
+            }
+            if (mirrorVertical) {
+                coordinates = floatArrayOf(
+                    coordinates[4],
+                    coordinates[5],
+                    coordinates[6],
+                    coordinates[7],
+                    coordinates[0],
+                    coordinates[1],
+                    coordinates[2],
+                    coordinates[3],
+                )
+            }
+            return coordinates
         }
 
         private fun floatBufferOf(vararg values: Float): FloatBuffer {
