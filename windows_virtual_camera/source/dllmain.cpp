@@ -38,7 +38,8 @@ constexpr CLSID CLSID_PhoneWebcamSource = {
 };
 
 constexpr DWORD kPreviewStreamId = 0;
-constexpr DWORD kPhotoStreamId = 1;
+constexpr DWORD kCaptureStreamId = 1;
+constexpr DWORD kPhotoStreamId = 2;
 constexpr UINT32 kWidth = 640;
 constexpr UINT32 kHeight = 360;
 constexpr UINT32 kFps = 30;
@@ -239,6 +240,8 @@ HRESULT AddCameraProfile(IMFSensorProfileCollection* profileCollection, REFGUID 
     HRESULT hr = MFCreateSensorProfile(profileId, 0, nullptr, &profile);
     if (FAILED(hr)) return hr;
     hr = profile->AddProfileFilter(kPreviewStreamId, L"((RES==;FRT<=30,1;SUT==))");
+    if (FAILED(hr)) return hr;
+    hr = profile->AddProfileFilter(kCaptureStreamId, L"((RES==;FRT<=30,1;SUT==))");
     if (FAILED(hr)) return hr;
     hr = profile->AddProfileFilter(kPhotoStreamId, L"((RES==;FRT<=30,1;SUT==))");
     if (FAILED(hr)) return hr;
@@ -1903,7 +1906,11 @@ public:
         if (FAILED(hr)) return hr;
         hr = MFCreateAttributes(&previewStreamAttributes_, 4);
         if (FAILED(hr)) return hr;
-        hr = SetCameraStreamAttributes(previewStreamAttributes_.Get(), kPreviewStreamId, PINNAME_VIDEO_CAPTURE);
+        hr = SetCameraStreamAttributes(previewStreamAttributes_.Get(), kPreviewStreamId, PINNAME_VIDEO_PREVIEW);
+        if (FAILED(hr)) return hr;
+        hr = MFCreateAttributes(&captureStreamAttributes_, 4);
+        if (FAILED(hr)) return hr;
+        hr = SetCameraStreamAttributes(captureStreamAttributes_.Get(), kCaptureStreamId, PINNAME_VIDEO_CAPTURE);
         if (FAILED(hr)) return hr;
         hr = MFCreateAttributes(&photoStreamAttributes_, 4);
         if (FAILED(hr)) return hr;
@@ -1926,11 +1933,23 @@ public:
         ComPtr<IMFStreamDescriptor> previewDescriptor;
         hr = MFCreateStreamDescriptor(kPreviewStreamId, mediaTypeCount, mediaTypes, &previewDescriptor);
         if (FAILED(hr)) return hr;
-        hr = SetCameraStreamAttributes(previewDescriptor.Get(), kPreviewStreamId, PINNAME_VIDEO_CAPTURE);
+        hr = SetCameraStreamAttributes(previewDescriptor.Get(), kPreviewStreamId, PINNAME_VIDEO_PREVIEW);
         if (FAILED(hr)) return hr;
 
         ComPtr<IMFMediaTypeHandler> handler;
         hr = previewDescriptor->GetMediaTypeHandler(&handler);
+        if (FAILED(hr)) return hr;
+        hr = handler->SetCurrentMediaType(nv12_1280.Get());
+        if (FAILED(hr)) return hr;
+
+        ComPtr<IMFStreamDescriptor> captureDescriptor;
+        hr = MFCreateStreamDescriptor(kCaptureStreamId, mediaTypeCount, mediaTypes, &captureDescriptor);
+        if (FAILED(hr)) return hr;
+        hr = SetCameraStreamAttributes(captureDescriptor.Get(), kCaptureStreamId, PINNAME_VIDEO_CAPTURE);
+        if (FAILED(hr)) return hr;
+
+        handler.Reset();
+        hr = captureDescriptor->GetMediaTypeHandler(&handler);
         if (FAILED(hr)) return hr;
         hr = handler->SetCurrentMediaType(nv12_1280.Get());
         if (FAILED(hr)) return hr;
@@ -1947,17 +1966,23 @@ public:
         hr = handler->SetCurrentMediaType(nv12_1280.Get());
         if (FAILED(hr)) return hr;
 
-        IMFStreamDescriptor* descriptors[] = { previewDescriptor.Get(), photoDescriptor.Get() };
+        IMFStreamDescriptor* descriptors[] = { previewDescriptor.Get(), captureDescriptor.Get(), photoDescriptor.Get() };
         hr = MFCreatePresentationDescriptor(ARRAYSIZE(descriptors), descriptors, &presentationDescriptor_);
         if (FAILED(hr)) return hr;
         hr = presentationDescriptor_->SelectStream(0);
         if (FAILED(hr)) return hr;
         hr = presentationDescriptor_->DeselectStream(1);
         if (FAILED(hr)) return hr;
+        hr = presentationDescriptor_->DeselectStream(2);
+        if (FAILED(hr)) return hr;
 
         previewStream_.Attach(new (std::nothrow) PhoneWebcamMediaStream(this, previewDescriptor.Get(), L"Preview"));
         if (previewStream_ == nullptr) return E_OUTOFMEMORY;
         hr = previewStream_->Initialize();
+        if (FAILED(hr)) return hr;
+        captureStream_.Attach(new (std::nothrow) PhoneWebcamMediaStream(this, captureDescriptor.Get(), L"Capture"));
+        if (captureStream_ == nullptr) return E_OUTOFMEMORY;
+        hr = captureStream_->Initialize();
         if (FAILED(hr)) return hr;
         photoStream_.Attach(new (std::nothrow) PhoneWebcamMediaStream(this, photoDescriptor.Get(), L"Photo"));
         if (photoStream_ == nullptr) return E_OUTOFMEMORY;
@@ -2046,7 +2071,7 @@ public:
         LogLine(L"Media source Start called.");
         if (state_ == SourceState::Shutdown) return MF_E_SHUTDOWN;
         if (timeFormat != nullptr && *timeFormat != GUID_NULL) return MF_E_UNSUPPORTED_TIME_FORMAT;
-        if (previewStream_ == nullptr || photoStream_ == nullptr) return MF_E_NOT_INITIALIZED;
+        if (previewStream_ == nullptr || captureStream_ == nullptr || photoStream_ == nullptr) return MF_E_NOT_INITIALIZED;
         if (descriptor == nullptr) {
             LogLine(L"Media source Start failed: presentation descriptor is null.");
             return E_INVALIDARG;
@@ -2098,6 +2123,8 @@ public:
             PhoneWebcamMediaStream* stream = nullptr;
             if (streamId == kPreviewStreamId) {
                 stream = previewStream_.Get();
+            } else if (streamId == kCaptureStreamId) {
+                stream = captureStream_.Get();
             } else if (streamId == kPhotoStreamId) {
                 stream = photoStream_.Get();
             } else {
@@ -2126,6 +2153,10 @@ public:
             HRESULT hr = previewStream_->Stop();
             if (FAILED(hr)) return hr;
         }
+        if (captureStream_ != nullptr) {
+            HRESULT hr = captureStream_->Stop();
+            if (FAILED(hr)) return hr;
+        }
         if (photoStream_ != nullptr) {
             HRESULT hr = photoStream_->Stop();
             if (FAILED(hr)) return hr;
@@ -2144,6 +2175,10 @@ public:
         if (previewStream_ != nullptr) {
             previewStream_->Shutdown();
             previewStream_.Reset();
+        }
+        if (captureStream_ != nullptr) {
+            captureStream_->Shutdown();
+            captureStream_.Reset();
         }
         if (photoStream_ != nullptr) {
             photoStream_->Shutdown();
@@ -2174,6 +2209,10 @@ public:
             if (previewStreamAttributes_ == nullptr) return MF_E_NOT_INITIALIZED;
             return previewStreamAttributes_.CopyTo(attributes);
         }
+        if (streamIdentifier == kCaptureStreamId) {
+            if (captureStreamAttributes_ == nullptr) return MF_E_NOT_INITIALIZED;
+            return captureStreamAttributes_.CopyTo(attributes);
+        }
         if (streamIdentifier == kPhotoStreamId) {
             if (photoStreamAttributes_ == nullptr) return MF_E_NOT_INITIALIZED;
             return photoStreamAttributes_.CopyTo(attributes);
@@ -2197,7 +2236,9 @@ public:
 
     STDMETHODIMP GetAllocatorUsage(DWORD outputStreamId, DWORD* inputStreamId, MFSampleAllocatorUsage* usage) override {
         if (inputStreamId == nullptr || usage == nullptr) return E_POINTER;
-        if (outputStreamId != kPreviewStreamId && outputStreamId != kPhotoStreamId) return MF_E_INVALIDSTREAMNUMBER;
+        if (outputStreamId != kPreviewStreamId && outputStreamId != kCaptureStreamId && outputStreamId != kPhotoStreamId) {
+            return MF_E_INVALIDSTREAMNUMBER;
+        }
         *inputStreamId = outputStreamId;
         *usage = MFSampleAllocatorUsage_DoesNotAllocate;
         return S_OK;
@@ -2210,8 +2251,10 @@ private:
     ComPtr<IMFPresentationDescriptor> presentationDescriptor_;
     ComPtr<IMFAttributes> sourceAttributes_;
     ComPtr<IMFAttributes> previewStreamAttributes_;
+    ComPtr<IMFAttributes> captureStreamAttributes_;
     ComPtr<IMFAttributes> photoStreamAttributes_;
     ComPtr<PhoneWebcamMediaStream> previewStream_;
+    ComPtr<PhoneWebcamMediaStream> captureStream_;
     ComPtr<PhoneWebcamMediaStream> photoStream_;
 };
 
