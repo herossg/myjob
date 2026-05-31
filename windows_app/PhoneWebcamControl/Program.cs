@@ -46,15 +46,20 @@ internal sealed class MyCamForm : Form
     private readonly Button cameraButton = new();
     private readonly Button installButton = new();
     private readonly Button testButton = new();
-    private readonly Button zoomOutButton = new();
-    private readonly Button zoomInButton = new();
+    private readonly Label zoomControlLabel = new();
+    private readonly TrackBar zoomSlider = new();
     private readonly Button autoFocusButton = new();
+    private readonly Button mirrorControlButton = new();
+    private readonly Button flashControlButton = new();
+    private readonly Button switchPhoneCameraButton = new();
+    private readonly Button orientationControlButton = new();
     private readonly ComboBox resolutionBox = new();
     private readonly ComboBox decodeModeBox = new();
     private readonly CheckBox autoUsbCheck = new();
     private readonly Label bottomLabel = new();
     private readonly System.Windows.Forms.Timer monitorTimer = new();
     private readonly System.Windows.Forms.Timer previewTimer = new();
+    private readonly System.Windows.Forms.Timer zoomCommitTimer = new();
     private readonly NotifyIcon trayIcon = new();
     private readonly HttpClient http = new() { Timeout = TimeSpan.FromMilliseconds(800) };
     private readonly CvMat virtualPreviewFrame = new();
@@ -82,6 +87,10 @@ internal sealed class MyCamForm : Form
     private int phoneStreamHeight = 360;
     private int virtualPreviewFailures;
     private int virtualPreviewBlackFrames;
+    private bool updatingZoomSlider;
+    private double phoneMinZoomRatio = 1.0;
+    private double phoneMaxZoomRatio = 1.0;
+    private double phoneZoomRatio = 1.0;
     private long lastLatencyEstimateMs = -1;
     private long lastStatusRoundTripMs = -1;
     private long lastPhoneFrameAgeMs = -1;
@@ -136,6 +145,13 @@ internal sealed class MyCamForm : Form
         monitorTimer.Interval = 2500;
         monitorTimer.Tick += async (_, _) => await MonitorAsync();
         monitorTimer.Start();
+
+        zoomCommitTimer.Interval = 140;
+        zoomCommitTimer.Tick += async (_, _) =>
+        {
+            zoomCommitTimer.Stop();
+            await CommitZoomSliderAsync();
+        };
 
         previewTimer.Interval = 33;
         previewTimer.Tick += async (_, _) => await RefreshPreviewAsync();
@@ -221,49 +237,81 @@ internal sealed class MyCamForm : Form
         ApplyPreviewLayout();
 
         footerPanel.Dock = DockStyle.Bottom;
-        footerPanel.Height = 110;
+        footerPanel.Height = 142;
         footerPanel.BackColor = Color.White;
         footerPanel.Padding = new Padding(24, 10, 24, 10);
 
         installButton.Text = "드라이버 설치/복구";
-        installButton.Size = new Size(140, 32);
+        installButton.Size = new Size(138, 32);
         installButton.Location = new Point(24, 18);
         installButton.Click += async (_, _) => await EnsureVirtualCameraInstalledAsync(true);
 
         decodeModeBox.DropDownStyle = ComboBoxStyle.DropDownList;
         decodeModeBox.Items.AddRange(decodeModeLabels.Cast<object>().ToArray());
         decodeModeBox.Size = new Size(150, 32);
-        decodeModeBox.Location = new Point(176, 19);
+        decodeModeBox.Location = new Point(172, 19);
         decodeModeBox.SelectedIndexChanged += (_, _) => SaveDecodeMode();
 
-        zoomOutButton.Text = "줌 -";
-        zoomOutButton.Size = new Size(72, 32);
-        zoomOutButton.Location = new Point(330, 18);
-        zoomOutButton.Click += async (_, _) => await SendControlAsync("/control/zoom?delta=-0.2");
+        zoomControlLabel.Text = "줌 1.00x";
+        zoomControlLabel.AutoSize = false;
+        zoomControlLabel.TextAlign = ContentAlignment.MiddleLeft;
+        zoomControlLabel.Location = new Point(334, 18);
+        zoomControlLabel.Size = new Size(86, 32);
 
-        zoomInButton.Text = "줌 +";
-        zoomInButton.Size = new Size(72, 32);
-        zoomInButton.Location = new Point(410, 18);
-        zoomInButton.Click += async (_, _) => await SendControlAsync("/control/zoom?delta=0.2");
+        zoomSlider.Minimum = 0;
+        zoomSlider.Maximum = 1000;
+        zoomSlider.TickFrequency = 100;
+        zoomSlider.SmallChange = 10;
+        zoomSlider.LargeChange = 50;
+        zoomSlider.Location = new Point(420, 15);
+        zoomSlider.Size = new Size(222, 40);
+        zoomSlider.ValueChanged += (_, _) => QueueZoomSliderCommit();
+        zoomSlider.MouseUp += async (_, _) => await CommitZoomSliderAsync();
+        zoomSlider.KeyUp += async (_, _) => await CommitZoomSliderAsync();
 
         autoFocusButton.Text = "자동 초점";
         autoFocusButton.Size = new Size(92, 32);
-        autoFocusButton.Location = new Point(490, 18);
+        autoFocusButton.Location = new Point(650, 18);
         autoFocusButton.Click += async (_, _) => await SendControlAsync("/control/autofocus");
 
         resolutionBox.DropDownStyle = ComboBoxStyle.DropDownList;
         resolutionBox.Size = new Size(150, 32);
-        resolutionBox.Location = new Point(596, 19);
+        resolutionBox.Location = new Point(752, 19);
         resolutionBox.SelectedIndexChanged += async (_, _) => await ChangePhoneResolutionAsync();
+
+        mirrorControlButton.Text = "좌우반전";
+        mirrorControlButton.Size = new Size(96, 32);
+        mirrorControlButton.Location = new Point(24, 58);
+        mirrorControlButton.Click += async (_, _) => await SendControlAsync("/control/mirror");
+
+        flashControlButton.Text = "플래시";
+        flashControlButton.Size = new Size(86, 32);
+        flashControlButton.Location = new Point(128, 58);
+        flashControlButton.Click += async (_, _) => await SendControlAsync("/control/flash");
+
+        switchPhoneCameraButton.Text = "전/후면";
+        switchPhoneCameraButton.Size = new Size(96, 32);
+        switchPhoneCameraButton.Location = new Point(222, 58);
+        switchPhoneCameraButton.Click += async (_, _) => await SendControlAndResetPreviewAsync("/control/camera");
+
+        orientationControlButton.Text = "가로/세로";
+        orientationControlButton.Size = new Size(100, 32);
+        orientationControlButton.Location = new Point(326, 58);
+        orientationControlButton.Click += async (_, _) => await SendControlAndResetPreviewAsync("/control/orientation");
 
         bottomLabel.AutoSize = false;
         bottomLabel.TextAlign = ContentAlignment.MiddleLeft;
-        bottomLabel.Location = new Point(24, 60);
+        bottomLabel.Location = new Point(24, 94);
         bottomLabel.Size = new Size(950, 40);
         bottomLabel.Font = new Font("Segoe UI", 9);
         bottomLabel.ForeColor = Color.FromArgb(63, 70, 82);
 
-        footerPanel.Controls.AddRange(new Control[] { installButton, decodeModeBox, zoomOutButton, zoomInButton, autoFocusButton, resolutionBox, bottomLabel });
+        footerPanel.Controls.AddRange(new Control[]
+        {
+            installButton, decodeModeBox, zoomControlLabel, zoomSlider, autoFocusButton, resolutionBox,
+            mirrorControlButton, flashControlButton, switchPhoneCameraButton, orientationControlButton,
+            bottomLabel
+        });
 
         Controls.Add(previewPanel);
         Controls.Add(footerPanel);
@@ -711,6 +759,39 @@ internal sealed class MyCamForm : Form
         }
     }
 
+    private async Task SendControlAndResetPreviewAsync(string path)
+    {
+        await SendControlAsync(path);
+        ResetVirtualPreviewCapture();
+        lock (directPreviewLock)
+        {
+            directPreviewBitmap?.Dispose();
+            directPreviewBitmap = null;
+            directPreviewAt = DateTime.MinValue;
+        }
+    }
+
+    private void QueueZoomSliderCommit()
+    {
+        if (updatingZoomSlider) return;
+        phoneZoomRatio = ZoomRatioFromSlider();
+        UpdateZoomLabel(phoneZoomRatio);
+        zoomCommitTimer.Stop();
+        zoomCommitTimer.Start();
+    }
+
+    private async Task CommitZoomSliderAsync()
+    {
+        if (updatingZoomSlider) return;
+        zoomCommitTimer.Stop();
+        var ratio = ZoomRatioFromSlider();
+        phoneZoomRatio = ratio;
+        UpdateZoomLabel(ratio);
+        await SendControlAsync(
+            "/control/zoom?ratio=" + ratio.ToString("F3", CultureInfo.InvariantCulture),
+            refreshStatus: false);
+    }
+
     private async Task FocusFromPreviewClickAsync(MouseEventArgs e)
     {
         if (previewBox.Width <= 0 || previewBox.Height <= 0 || previewBox.Image == null) return;
@@ -755,6 +836,8 @@ internal sealed class MyCamForm : Form
             }
 
             UpdateResolutionBox(status);
+            UpdateZoomControls(status);
+            UpdatePhoneControlButtons(status);
             var focus = status.TouchFocusLocked ? "터치 고정" : "자동";
             var camera = status.FrontCamera ? "전면" : "후면";
             var mode = status.JpegMjpegEnabled ? "H.264 + JPEG/MJPEG" : "H.264 Only";
@@ -846,6 +929,67 @@ internal sealed class MyCamForm : Form
             resolutionBox.EndUpdate();
             updatingResolutionBox = false;
         }
+    }
+
+    private void UpdateZoomControls(PhoneStatus status)
+    {
+        phoneMinZoomRatio = Math.Max(0.01, status.MinZoomRatio);
+        phoneMaxZoomRatio = Math.Max(phoneMinZoomRatio, status.MaxZoomRatio);
+        phoneZoomRatio = Math.Clamp(status.ZoomRatio, phoneMinZoomRatio, phoneMaxZoomRatio);
+
+        updatingZoomSlider = true;
+        try
+        {
+            zoomSlider.Enabled = phoneMaxZoomRatio > phoneMinZoomRatio + 0.01;
+            zoomSlider.Value = SliderValueFromZoomRatio(phoneZoomRatio);
+            UpdateZoomLabel(phoneZoomRatio);
+        }
+        finally
+        {
+            updatingZoomSlider = false;
+        }
+    }
+
+    private void UpdateZoomLabel(double ratio)
+    {
+        zoomControlLabel.Text = $"줌 {ratio:F2}x";
+    }
+
+    private int SliderValueFromZoomRatio(double ratio)
+    {
+        if (phoneMaxZoomRatio <= phoneMinZoomRatio) return zoomSlider.Minimum;
+        var normalized = (ratio - phoneMinZoomRatio) / (phoneMaxZoomRatio - phoneMinZoomRatio);
+        var value = zoomSlider.Minimum + normalized * (zoomSlider.Maximum - zoomSlider.Minimum);
+        return (int)Math.Clamp(Math.Round(value), zoomSlider.Minimum, zoomSlider.Maximum);
+    }
+
+    private double ZoomRatioFromSlider()
+    {
+        if (phoneMaxZoomRatio <= phoneMinZoomRatio) return phoneMinZoomRatio;
+        var normalized = (zoomSlider.Value - zoomSlider.Minimum) /
+            (double)(zoomSlider.Maximum - zoomSlider.Minimum);
+        return phoneMinZoomRatio + normalized * (phoneMaxZoomRatio - phoneMinZoomRatio);
+    }
+
+    private void UpdatePhoneControlButtons(PhoneStatus status)
+    {
+        mirrorControlButton.Text = status.MirrorOutput ? "좌우반전 켬" : "좌우반전 끔";
+        flashControlButton.Text = status.FlashEnabled ? "플래시 켬" : "플래시 끔";
+        flashControlButton.Enabled = !status.FrontCamera;
+        switchPhoneCameraButton.Text = status.FrontCamera ? "전면 카메라" : "후면 카메라";
+        orientationControlButton.Text = status.Portrait ? "세로 모드" : "가로 모드";
+
+        SetButtonActive(mirrorControlButton, status.MirrorOutput);
+        SetButtonActive(flashControlButton, status.FlashEnabled && !status.FrontCamera);
+        SetButtonActive(switchPhoneCameraButton, status.FrontCamera);
+        SetButtonActive(orientationControlButton, status.Portrait);
+    }
+
+    private static void SetButtonActive(Button button, bool active)
+    {
+        button.BackColor = active ? Color.FromArgb(218, 244, 238) : SystemColors.Control;
+        button.ForeColor = active ? Color.FromArgb(20, 112, 92) : SystemColors.ControlText;
+        button.UseVisualStyleBackColor = !active;
     }
 
     private Rectangle GetDisplayedImageRectangle()
@@ -1226,6 +1370,8 @@ internal sealed class PhoneStatus
     public bool FrontCamera { get; set; }
     public bool JpegMjpegEnabled { get; set; }
     public bool TouchFocusLocked { get; set; }
+    public bool MirrorOutput { get; set; }
+    public bool FlashEnabled { get; set; }
     public long PhoneNowElapsedMs { get; set; }
     public long PhoneNowUnixMs { get; set; }
     public long LastH264FrameSequence { get; set; }

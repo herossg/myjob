@@ -1149,6 +1149,50 @@ class MainActivity : ComponentActivity() {
                     runOnUiThread { resetAutoFocus() }
                     true
                 }
+                "/control/mirror" -> {
+                    val enabled = query["enabled"].toControlBoolean()
+                    runOnUiThread {
+                        if (enabled == null || enabled != mirrorOutput) {
+                            toggleMirrorOutput()
+                        } else {
+                            updateStatusText("")
+                        }
+                    }
+                    true
+                }
+                "/control/flash" -> {
+                    val enabled = query["enabled"].toControlBoolean()
+                    runOnUiThread {
+                        if (enabled == null || enabled != flashEnabled) {
+                            toggleFlash()
+                        } else {
+                            updateStatusText("")
+                        }
+                    }
+                    true
+                }
+                "/control/camera" -> {
+                    val front = query["front"].toControlBoolean()
+                    runOnUiThread {
+                        if (front == null || front != useFrontCamera) {
+                            toggleCamera()
+                        } else {
+                            updateStatusText("")
+                        }
+                    }
+                    true
+                }
+                "/control/orientation" -> {
+                    val portrait = query["portrait"].toControlBoolean()
+                    runOnUiThread {
+                        if (portrait == null || portrait != usePortraitMode) {
+                            toggleStreamOrientation()
+                        } else {
+                            updateStatusText("")
+                        }
+                    }
+                    true
+                }
                 "/control/restart" -> {
                     runOnUiThread { restartCamera(0) }
                     true
@@ -1176,6 +1220,14 @@ class MainActivity : ComponentActivity() {
         } catch (error: Throwable) {
             Log.w(logTag, "Remote control failed", error)
             false
+        }
+    }
+
+    private fun String?.toControlBoolean(): Boolean? {
+        return when (this?.lowercase()) {
+            "1", "true", "yes", "on" -> true
+            "0", "false", "no", "off" -> false
+            else -> null
         }
     }
 
