@@ -61,6 +61,8 @@ internal sealed class MyCamForm : Form
     private readonly object directPreviewLock = new();
     private readonly string[] decodeModeValues = { "cpu", "gpu", "gpu-direct" };
     private readonly string[] decodeModeLabels = { "CPU 안정 모드", "GPU 안정 모드", "GPU Direct 실험" };
+    private static readonly TimeSpan PhoneFrameStaleThreshold = TimeSpan.FromMilliseconds(2500);
+    private static readonly TimeSpan PhoneStreamRestartInterval = TimeSpan.FromSeconds(8);
 
     private string? adbPath;
     private CvCapture? virtualPreviewCapture;
@@ -86,6 +88,7 @@ internal sealed class MyCamForm : Form
     private long lastPhoneEncodeDelayMs = -1;
     private DateTime virtualPreviewDisabledUntil = DateTime.MinValue;
     private DateTime lastHttpPreviewAttempt = DateTime.MinValue;
+    private DateTime lastPhoneStreamRestartAttempt = DateTime.MinValue;
 
     public MyCamForm()
     {
@@ -681,13 +684,13 @@ internal sealed class MyCamForm : Form
         }
     }
 
-    private async Task SendControlAsync(string path)
+    private async Task SendControlAsync(string path, bool refreshStatus = true)
     {
         try
         {
             using var response = await http.GetAsync("http://127.0.0.1:8080" + path);
             SetStatus(response.IsSuccessStatusCode ? "폰 카메라 제어 명령을 보냈습니다." : "폰 카메라 제어 명령이 실패했습니다.", response.IsSuccessStatusCode);
-            if (response.IsSuccessStatusCode)
+            if (response.IsSuccessStatusCode && refreshStatus)
             {
                 await RefreshPhoneStatusAsync();
             }
@@ -731,6 +734,7 @@ internal sealed class MyCamForm : Form
             if (status == null) return;
 
             UpdateLatencyStats(status, stopwatch.ElapsedMilliseconds);
+            await RecoverStalePhoneStreamAsync(status);
 
             if (phoneStreamWidth != status.Width || phoneStreamHeight != status.Height)
             {
@@ -753,6 +757,27 @@ internal sealed class MyCamForm : Form
         {
             UpdateBottomText();
         }
+    }
+
+    private async Task RecoverStalePhoneStreamAsync(PhoneStatus status)
+    {
+        var frameAgeMs = status.LastH264FrameAgeMs ?? -1;
+        if (frameAgeMs < (long)PhoneFrameStaleThreshold.TotalMilliseconds)
+        {
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        if (now - lastPhoneStreamRestartAttempt < PhoneStreamRestartInterval)
+        {
+            return;
+        }
+
+        lastPhoneStreamRestartAttempt = now;
+        LogControl($"H.264 frame stale. ageMs={frameAgeMs}. Restarting phone camera pipeline.");
+        SetStatus("폰 영상이 멈춰 카메라를 재시작합니다.", false);
+        await SendControlAsync("/control/restart", refreshStatus: false);
+        ResetVirtualPreviewCapture();
     }
 
     private void UpdateLatencyStats(PhoneStatus status, long roundTripMs)

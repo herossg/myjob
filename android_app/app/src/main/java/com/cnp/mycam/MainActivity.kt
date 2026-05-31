@@ -1149,6 +1149,10 @@ class MainActivity : ComponentActivity() {
                     runOnUiThread { resetAutoFocus() }
                     true
                 }
+                "/control/restart" -> {
+                    runOnUiThread { restartCamera(0) }
+                    true
+                }
                 "/control/resolution" -> {
                     val index = query["index"]?.toIntOrNull()
                     val width = query["width"]?.toIntOrNull()
