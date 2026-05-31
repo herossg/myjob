@@ -1906,7 +1906,7 @@ public:
         if (FAILED(hr)) return hr;
         hr = MFCreateAttributes(&previewStreamAttributes_, 4);
         if (FAILED(hr)) return hr;
-        hr = SetCameraStreamAttributes(previewStreamAttributes_.Get(), kPreviewStreamId, PINNAME_VIDEO_PREVIEW);
+        hr = SetCameraStreamAttributes(previewStreamAttributes_.Get(), kPreviewStreamId, PINNAME_VIDEO_CAPTURE);
         if (FAILED(hr)) return hr;
         hr = MFCreateAttributes(&captureStreamAttributes_, 4);
         if (FAILED(hr)) return hr;
@@ -1914,7 +1914,7 @@ public:
         if (FAILED(hr)) return hr;
         hr = MFCreateAttributes(&photoStreamAttributes_, 4);
         if (FAILED(hr)) return hr;
-        hr = SetCameraStreamAttributes(photoStreamAttributes_.Get(), kPhotoStreamId, PINNAME_VIDEO_STILL);
+        hr = SetCameraStreamAttributes(photoStreamAttributes_.Get(), kPhotoStreamId, PINNAME_VIDEO_CAPTURE);
         if (FAILED(hr)) return hr;
 
         IMFMediaType* mediaTypes[] = {
@@ -1933,7 +1933,7 @@ public:
         ComPtr<IMFStreamDescriptor> previewDescriptor;
         hr = MFCreateStreamDescriptor(kPreviewStreamId, mediaTypeCount, mediaTypes, &previewDescriptor);
         if (FAILED(hr)) return hr;
-        hr = SetCameraStreamAttributes(previewDescriptor.Get(), kPreviewStreamId, PINNAME_VIDEO_PREVIEW);
+        hr = SetCameraStreamAttributes(previewDescriptor.Get(), kPreviewStreamId, PINNAME_VIDEO_CAPTURE);
         if (FAILED(hr)) return hr;
 
         ComPtr<IMFMediaTypeHandler> handler;
@@ -1957,7 +1957,7 @@ public:
         ComPtr<IMFStreamDescriptor> photoDescriptor;
         hr = MFCreateStreamDescriptor(kPhotoStreamId, mediaTypeCount, mediaTypes, &photoDescriptor);
         if (FAILED(hr)) return hr;
-        hr = SetCameraStreamAttributes(photoDescriptor.Get(), kPhotoStreamId, PINNAME_VIDEO_STILL);
+        hr = SetCameraStreamAttributes(photoDescriptor.Get(), kPhotoStreamId, PINNAME_VIDEO_CAPTURE);
         if (FAILED(hr)) return hr;
 
         handler.Reset();

@@ -253,6 +253,32 @@ std::filesystem::path ProgramDataDirectory() {
     return std::filesystem::path(std::wstring(buffer.data(), length));
 }
 
+std::filesystem::path NewInstalledDllPath(const std::filesystem::path& installDir) {
+    FILETIME fileTime{};
+    GetSystemTimeAsFileTime(&fileTime);
+    ULARGE_INTEGER ticks{};
+    ticks.LowPart = fileTime.dwLowDateTime;
+    ticks.HighPart = fileTime.dwHighDateTime;
+
+    wchar_t fileName[96]{};
+    swprintf_s(fileName, L"PhoneWebcamSource_%llu.dll", ticks.QuadPart);
+    return installDir / fileName;
+}
+
+void DeleteOldUnlockedSourceDlls(const std::filesystem::path& installDir, const std::filesystem::path& keepPath) {
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(installDir, error)) {
+        if (error) break;
+        if (!entry.is_regular_file()) continue;
+        const auto path = entry.path();
+        if (path == keepPath) continue;
+        const auto name = path.filename().wstring();
+        if (name.rfind(L"PhoneWebcamSource_", 0) == 0 && path.extension() == L".dll") {
+            DeleteFileW(path.c_str());
+        }
+    }
+}
+
 void StopServiceIfRunning(const wchar_t* serviceName) {
     SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (manager == nullptr) return;
@@ -380,16 +406,15 @@ int InstallComServerMachine() {
         return 1;
     }
 
-    StopServiceIfRunning(L"FrameServer");
     StopServiceIfRunning(L"FrameServerMonitor");
+    StopServiceIfRunning(L"FrameServer");
 
-    const auto installedDll = installDir / kSourceDllName;
+    const auto installedDll = NewInstalledDllPath(installDir);
     if (!CopyFileW(sourceDll.c_str(), installedDll.c_str(), FALSE)) {
         std::cerr << "PhoneWebcamSource.dll copy failed: " << GetLastError() << "\n";
         std::cerr << "Close Windows Camera, OBS, Zoom, and MyCam preview, then try again.\n";
         return 1;
     }
-
     const auto aclCommand =
         L"icacls.exe \"" + installDir.wstring() +
         L"\" /grant \"*S-1-5-11:(OI)(CI)M\" \"*S-1-5-19:(OI)(CI)M\" \"*S-1-5-20:(OI)(CI)M\"";
@@ -400,6 +425,7 @@ int InstallComServerMachine() {
     if (RegisterComServerMachine(installedDll) != 0) {
         return 1;
     }
+    DeleteOldUnlockedSourceDlls(installDir, installedDll);
 
     std::wcout << L"PhoneWebcamSource.dll installed: " << installedDll.wstring() << L"\n";
     return 0;
