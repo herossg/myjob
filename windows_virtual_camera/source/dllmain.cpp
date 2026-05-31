@@ -14,6 +14,10 @@
 #include <wrl/client.h>
 #include <ks.h>
 #include <ksmedia.h>
+#ifdef _IKsControl_
+#undef _IKsControl_
+#endif
+#include <dmksctrl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +39,13 @@ constexpr CLSID CLSID_PhoneWebcamSource = {
     0x17f1,
     0x4e91,
     {0x8e, 0x4f, 0x9a, 0x9d, 0x8a, 0x29, 0xf4, 0x3b},
+};
+
+constexpr IID IID_MyCamKsControl = {
+    0x28f54685,
+    0x06fd,
+    0x11d2,
+    {0xb2, 0x7a, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96},
 };
 
 constexpr DWORD kPreviewStreamId = 0;
@@ -75,6 +86,64 @@ enum class SourceState {
 };
 
 class PhoneWebcamMediaSource;
+
+constexpr HRESULT kKsNotSupported = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+
+class UnsupportedKsControl final : public IKsControl {
+public:
+    UnsupportedKsControl() {
+        ++g_objectCount;
+    }
+
+    ~UnsupportedKsControl() {
+        --g_objectCount;
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** object) override {
+        if (object == nullptr) return E_POINTER;
+        *object = nullptr;
+        if (riid == IID_IUnknown || riid == IID_MyCamKsControl) {
+            *object = static_cast<IKsControl*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return InterlockedIncrement(&refCount_);
+    }
+
+    STDMETHODIMP_(ULONG) Release() override {
+        const ULONG count = InterlockedDecrement(&refCount_);
+        if (count == 0) delete this;
+        return count;
+    }
+
+    STDMETHODIMP KsProperty(PKSPROPERTY, ULONG, PVOID, ULONG, ULONG* bytesReturned) override {
+        if (bytesReturned != nullptr) {
+            *bytesReturned = 0;
+        }
+        return kKsNotSupported;
+    }
+
+    STDMETHODIMP KsMethod(PKSMETHOD, ULONG, PVOID, ULONG, ULONG* bytesReturned) override {
+        if (bytesReturned != nullptr) {
+            *bytesReturned = 0;
+        }
+        return kKsNotSupported;
+    }
+
+    STDMETHODIMP KsEvent(PKSEVENT, ULONG, PVOID, ULONG, ULONG* bytesReturned) override {
+        if (bytesReturned != nullptr) {
+            *bytesReturned = 0;
+        }
+        return kKsNotSupported;
+    }
+
+private:
+    volatile long refCount_ = 1;
+};
 
 void LogLine(const wchar_t* message) {
     CreateDirectoryW(L"C:\\ProgramData\\PhoneWebcam", nullptr);
@@ -1500,7 +1569,7 @@ private:
     unsigned long long decodedFrames_ = 0;
 };
 
-class PhoneWebcamMediaStream final : public IMFMediaStream {
+class PhoneWebcamMediaStream final : public IMFMediaStream2, public IKsControl {
 public:
     PhoneWebcamMediaStream(PhoneWebcamMediaSource* parent, IMFStreamDescriptor* descriptor, const wchar_t* logName)
         : parent_(parent), descriptor_(descriptor), logName_(logName) {
@@ -1516,8 +1585,16 @@ public:
         if (object == nullptr) return E_POINTER;
         *object = nullptr;
 
-        if (riid == IID_IUnknown || riid == __uuidof(IMFMediaEventGenerator) || riid == __uuidof(IMFMediaStream)) {
-            *object = static_cast<IMFMediaStream*>(this);
+        if (riid == IID_IUnknown ||
+            riid == __uuidof(IMFMediaEventGenerator) ||
+            riid == __uuidof(IMFMediaStream) ||
+            riid == __uuidof(IMFMediaStream2)) {
+            *object = static_cast<IMFMediaStream2*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == IID_MyCamKsControl) {
+            *object = static_cast<IKsControl*>(this);
             AddRef();
             return S_OK;
         }
@@ -1805,6 +1882,41 @@ public:
         return eventQueue_->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK, sample.Get());
     }
 
+    STDMETHODIMP SetStreamState(MF_STREAM_STATE value) override {
+        if (isShutdown_) return MF_E_SHUTDOWN;
+        streamState_ = value;
+        isRunning_ = value == MF_STREAM_STATE_RUNNING;
+        return S_OK;
+    }
+
+    STDMETHODIMP GetStreamState(MF_STREAM_STATE* value) override {
+        if (value == nullptr) return E_POINTER;
+        if (isShutdown_) return MF_E_SHUTDOWN;
+        *value = streamState_;
+        return S_OK;
+    }
+
+    STDMETHODIMP KsProperty(PKSPROPERTY, ULONG, PVOID, ULONG, ULONG* bytesReturned) override {
+        if (bytesReturned != nullptr) {
+            *bytesReturned = 0;
+        }
+        return kKsNotSupported;
+    }
+
+    STDMETHODIMP KsMethod(PKSMETHOD, ULONG, PVOID, ULONG, ULONG* bytesReturned) override {
+        if (bytesReturned != nullptr) {
+            *bytesReturned = 0;
+        }
+        return kKsNotSupported;
+    }
+
+    STDMETHODIMP KsEvent(PKSEVENT, ULONG, PVOID, ULONG, ULONG* bytesReturned) override {
+        if (bytesReturned != nullptr) {
+            *bytesReturned = 0;
+        }
+        return kKsNotSupported;
+    }
+
     HRESULT Initialize() {
         return MFCreateEventQueue(&eventQueue_);
     }
@@ -1812,6 +1924,7 @@ public:
     HRESULT Start() {
         if (isShutdown_) return MF_E_SHUTDOWN;
         isRunning_ = true;
+        streamState_ = MF_STREAM_STATE_RUNNING;
         frameIndex_ = 0;
         lastH264FrameSequence_ = 0;
         lastSampleLogTime_ = {};
@@ -1827,12 +1940,14 @@ public:
     HRESULT Stop() {
         if (isShutdown_) return MF_E_SHUTDOWN;
         isRunning_ = false;
+        streamState_ = MF_STREAM_STATE_STOPPED;
         return QueueEvent(MEStreamStopped, GUID_NULL, S_OK, nullptr);
     }
 
     HRESULT Shutdown() {
         isShutdown_ = true;
         isRunning_ = false;
+        streamState_ = MF_STREAM_STATE_STOPPED;
         descriptor_.Reset();
         if (eventQueue_ != nullptr) {
             eventQueue_->Shutdown();
@@ -1849,6 +1964,7 @@ private:
     const wchar_t* logName_ = L"Unknown";
     bool isShutdown_ = false;
     bool isRunning_ = false;
+    MF_STREAM_STATE streamState_ = MF_STREAM_STATE_STOPPED;
     UINT64 frameIndex_ = 0;
     UINT64 lastH264FrameSequence_ = 0;
     std::chrono::steady_clock::time_point lastSampleLogTime_{};
@@ -1860,7 +1976,7 @@ private:
     unsigned long long scaledFrameCount_ = 0;
 };
 
-class PhoneWebcamMediaSource final : public IMFMediaSourceEx, public IMFGetService, public IMFSampleAllocatorControl {
+class PhoneWebcamMediaSource final : public IMFMediaSourceEx, public IMFGetService, public IMFSampleAllocatorControl, public IKsControl {
 public:
     PhoneWebcamMediaSource() {
         ++g_objectCount;
@@ -1903,6 +2019,11 @@ public:
         hr = CreateYuy2MediaType(1920, 1080, &yuy2_1920);
         if (FAILED(hr)) return hr;
         hr = CreateSourceAttributes(&sourceAttributes_);
+        if (FAILED(hr)) return hr;
+        ComPtr<IKsControl> filterKsControl;
+        filterKsControl.Attach(new (std::nothrow) UnsupportedKsControl());
+        if (filterKsControl == nullptr) return E_OUTOFMEMORY;
+        hr = sourceAttributes_->SetUnknown(MF_DEVICESTREAM_FILTER_KSCONTROL, filterKsControl.Get());
         if (FAILED(hr)) return hr;
         hr = MFCreateAttributes(&previewStreamAttributes_, 4);
         if (FAILED(hr)) return hr;
@@ -1980,13 +2101,28 @@ public:
         if (previewStream_ == nullptr) return E_OUTOFMEMORY;
         hr = previewStream_->Initialize();
         if (FAILED(hr)) return hr;
+        ComPtr<IKsControl> previewPinKsControl;
+        previewPinKsControl.Attach(new (std::nothrow) UnsupportedKsControl());
+        if (previewPinKsControl == nullptr) return E_OUTOFMEMORY;
+        hr = previewDescriptor->SetUnknown(MF_DEVICESTREAM_PIN_KSCONTROL, previewPinKsControl.Get());
+        if (FAILED(hr)) return hr;
         captureStream_.Attach(new (std::nothrow) PhoneWebcamMediaStream(this, captureDescriptor.Get(), L"Capture"));
         if (captureStream_ == nullptr) return E_OUTOFMEMORY;
         hr = captureStream_->Initialize();
         if (FAILED(hr)) return hr;
+        ComPtr<IKsControl> capturePinKsControl;
+        capturePinKsControl.Attach(new (std::nothrow) UnsupportedKsControl());
+        if (capturePinKsControl == nullptr) return E_OUTOFMEMORY;
+        hr = captureDescriptor->SetUnknown(MF_DEVICESTREAM_PIN_KSCONTROL, capturePinKsControl.Get());
+        if (FAILED(hr)) return hr;
         photoStream_.Attach(new (std::nothrow) PhoneWebcamMediaStream(this, photoDescriptor.Get(), L"Photo"));
         if (photoStream_ == nullptr) return E_OUTOFMEMORY;
         hr = photoStream_->Initialize();
+        if (FAILED(hr)) return hr;
+        ComPtr<IKsControl> photoPinKsControl;
+        photoPinKsControl.Attach(new (std::nothrow) UnsupportedKsControl());
+        if (photoPinKsControl == nullptr) return E_OUTOFMEMORY;
+        hr = photoDescriptor->SetUnknown(MF_DEVICESTREAM_PIN_KSCONTROL, photoPinKsControl.Get());
         if (FAILED(hr)) return hr;
 
         hr = MFCreateEventQueue(&eventQueue_);
@@ -2015,6 +2151,11 @@ public:
         }
         if (riid == __uuidof(IMFSampleAllocatorControl)) {
             *object = static_cast<IMFSampleAllocatorControl*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == IID_MyCamKsControl) {
+            *object = static_cast<IKsControl*>(this);
             AddRef();
             return S_OK;
         }
@@ -2131,7 +2272,11 @@ public:
                 return MF_E_INVALIDSTREAMNUMBER;
             }
 
-            hr = eventQueue_->QueueEventParamUnk(wasStopped ? MENewStream : MEUpdatedStream, GUID_NULL, S_OK, stream);
+            hr = eventQueue_->QueueEventParamUnk(
+                wasStopped ? MENewStream : MEUpdatedStream,
+                GUID_NULL,
+                S_OK,
+                static_cast<IMFMediaStream*>(stream));
             if (FAILED(hr)) return hr;
             hr = stream->Start();
             if (FAILED(hr)) return hr;
@@ -2139,7 +2284,11 @@ public:
         }
 
         if (!startedAny) {
-            hr = eventQueue_->QueueEventParamUnk(wasStopped ? MENewStream : MEUpdatedStream, GUID_NULL, S_OK, previewStream_.Get());
+            hr = eventQueue_->QueueEventParamUnk(
+                wasStopped ? MENewStream : MEUpdatedStream,
+                GUID_NULL,
+                S_OK,
+                static_cast<IMFMediaStream*>(previewStream_.Get()));
             if (FAILED(hr)) return hr;
             return previewStream_->Start();
         }
@@ -2242,6 +2391,27 @@ public:
         *inputStreamId = outputStreamId;
         *usage = MFSampleAllocatorUsage_DoesNotAllocate;
         return S_OK;
+    }
+
+    STDMETHODIMP KsProperty(PKSPROPERTY, ULONG, PVOID, ULONG, ULONG* bytesReturned) override {
+        if (bytesReturned != nullptr) {
+            *bytesReturned = 0;
+        }
+        return kKsNotSupported;
+    }
+
+    STDMETHODIMP KsMethod(PKSMETHOD, ULONG, PVOID, ULONG, ULONG* bytesReturned) override {
+        if (bytesReturned != nullptr) {
+            *bytesReturned = 0;
+        }
+        return kKsNotSupported;
+    }
+
+    STDMETHODIMP KsEvent(PKSEVENT, ULONG, PVOID, ULONG, ULONG* bytesReturned) override {
+        if (bytesReturned != nullptr) {
+            *bytesReturned = 0;
+        }
+        return kKsNotSupported;
     }
 
 private:

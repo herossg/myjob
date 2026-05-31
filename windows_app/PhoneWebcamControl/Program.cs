@@ -27,7 +27,7 @@ internal static class Program
 
 internal sealed class MyCamForm : Form
 {
-    private const string DriverVersion = "mycam-2026-05-31-cameraapp-stream-category-1";
+    private const string DriverVersion = "mycam-2026-05-31-frame-server-interfaces-1";
     private static readonly string InstallDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "PhoneWebcam");
