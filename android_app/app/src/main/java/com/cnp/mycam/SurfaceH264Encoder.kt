@@ -129,24 +129,38 @@ class SurfaceH264Encoder(
     private fun normalizeNalUnits(data: ByteArray): ByteArray {
         if (hasStartCode(data)) return data
 
-        val output = ArrayList<Byte>(data.size + 16)
+        var scanOffset = 0
+        var outputSize = 0
+        var nalCount = 0
+        while (scanOffset + 4 <= data.size) {
+            val length = readInt(data, scanOffset)
+            scanOffset += 4
+            if (length <= 0 || scanOffset + length > data.size) {
+                return byteArrayOf(0, 0, 0, 1) + data
+            }
+            outputSize += 4 + length
+            scanOffset += length
+            nalCount++
+        }
+        if (nalCount == 0 || scanOffset != data.size) {
+            return byteArrayOf(0, 0, 0, 1) + data
+        }
+
+        val output = ByteArray(outputSize)
         var offset = 0
+        var outputOffset = 0
         while (offset + 4 <= data.size) {
             val length = readInt(data, offset)
             offset += 4
-            if (length <= 0 || offset + length > data.size) {
-                return byteArrayOf(0, 0, 0, 1) + data
-            }
-            output.add(0)
-            output.add(0)
-            output.add(0)
-            output.add(1)
-            for (i in 0 until length) {
-                output.add(data[offset + i])
-            }
+            output[outputOffset++] = 0
+            output[outputOffset++] = 0
+            output[outputOffset++] = 0
+            output[outputOffset++] = 1
+            System.arraycopy(data, offset, output, outputOffset, length)
+            outputOffset += length
             offset += length
         }
-        return output.toByteArray()
+        return output
     }
 
     private fun codecConfigFromOutputFormat(): ByteArray? {

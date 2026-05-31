@@ -636,11 +636,25 @@ internal sealed class MyCamForm : Form
         virtualPreviewFrame.Dispose();
     }
 
-    private async Task PausePreviewForDriverInstallAsync()
+    private void PausePreview()
     {
         previewTimer.Stop();
         StopDirectPreviewWorker();
         ResetVirtualPreviewCapture();
+    }
+
+    private void ResumePreview()
+    {
+        if (!previewTimer.Enabled)
+        {
+            previewTimer.Start();
+        }
+        StartDirectPreviewWorker();
+    }
+
+    private async Task PausePreviewForDriverInstallAsync()
+    {
+        PausePreview();
 
         var old = previewBox.Image;
         previewBox.Image = null;
@@ -652,11 +666,7 @@ internal sealed class MyCamForm : Form
 
     private void ResumePreviewAfterDriverInstall()
     {
-        if (!previewTimer.Enabled)
-        {
-            previewTimer.Start();
-        }
-        StartDirectPreviewWorker();
+        ResumePreview();
     }
 
     private async Task<byte[]> GetPreviewJpegAsync()
@@ -1060,6 +1070,7 @@ internal sealed class MyCamForm : Form
 
     private void HideToTray()
     {
+        PausePreview();
         Hide();
         trayIcon.ShowBalloonTip(1200, "MyCam", "트레이에서 계속 실행 중입니다.", ToolTipIcon.Info);
     }
@@ -1068,6 +1079,7 @@ internal sealed class MyCamForm : Form
     {
         Show();
         WindowState = FormWindowState.Normal;
+        ResumePreview();
         Activate();
     }
 

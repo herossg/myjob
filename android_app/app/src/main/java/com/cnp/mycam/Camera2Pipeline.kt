@@ -18,8 +18,10 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import androidx.core.content.ContextCompat
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -54,6 +56,7 @@ class Camera2Pipeline(
     private var sensorOrientation = 0
     private var currentWidth = 0
     private var currentHeight = 0
+    private var targetFpsRange: Range<Int>? = null
 
     @SuppressLint("MissingPermission")
     fun start(
@@ -97,6 +100,10 @@ class Camera2Pipeline(
             maxZoomRatio = selectedCharacteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
                 ?.coerceAtLeast(1f) ?: 1f
             sensorOrientation = selectedCharacteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            targetFpsRange = selectTargetFpsRange(selectedCharacteristics)
+            targetFpsRange?.let { range ->
+                Log.i(tag, "Camera2 target fps range selected: ${range.lower}-${range.upper}")
+            }
             flashAvailable = selectedCharacteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             flashEnabled = enableFlash && flashAvailable && !useFrontCamera
             zoomRatio = zoomRatio.coerceIn(1f, maxZoomRatio)
@@ -203,6 +210,7 @@ class Camera2Pipeline(
         encoder = null
         cameraInputSurface = null
         requestBuilder = null
+        targetFpsRange = null
         flashEnabled = false
         flashAvailable = false
         oldThread?.quitSafely()
@@ -285,6 +293,7 @@ class Camera2Pipeline(
                             set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
                             set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
                             set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
+                            applyTargetFpsRange(this)
                             setFlashMode(this)
                         }
                         updateRepeatingRequest()
@@ -311,8 +320,15 @@ class Camera2Pipeline(
         if (!touchFocusLocked) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         }
+        applyTargetFpsRange(builder)
         setFlashMode(builder)
         submitRepeating(builder)
+    }
+
+    private fun applyTargetFpsRange(builder: CaptureRequest.Builder) {
+        targetFpsRange?.let { range ->
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+        }
     }
 
     private fun setFlashMode(builder: CaptureRequest.Builder) {
@@ -341,6 +357,21 @@ class Camera2Pipeline(
             cameraManager.getCameraCharacteristics(cameraId)
                 .get(CameraCharacteristics.LENS_FACING) == targetFacing
         } ?: cameraManager.cameraIdList.first()
+    }
+
+    private fun selectTargetFpsRange(characteristics: CameraCharacteristics): Range<Int>? {
+        val ranges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?: return null
+        val desired = streamFps
+        return ranges.firstOrNull { it.lower == desired && it.upper == desired }
+            ?: ranges.filter { it.upper == desired }.maxByOrNull { it.lower }
+            ?: ranges.filter { it.lower <= desired && it.upper >= desired }.maxByOrNull { it.lower }
+            ?: ranges.minWithOrNull(
+                compareBy<Range<Int>>(
+                    { abs(it.upper - desired) },
+                    { abs(it.lower - desired) },
+                ),
+            )
     }
 
     private fun zoomCrop(sensor: Rect, ratio: Float): Rect {
