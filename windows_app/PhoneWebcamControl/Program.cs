@@ -53,6 +53,7 @@ internal sealed class MyCamForm : Form
     private readonly Button flashControlButton = new();
     private readonly Button switchPhoneCameraButton = new();
     private readonly Button orientationControlButton = new();
+    private readonly Button phonePreviewControlButton = new();
     private readonly ComboBox resolutionBox = new();
     private readonly ComboBox decodeModeBox = new();
     private readonly CheckBox autoUsbCheck = new();
@@ -299,6 +300,11 @@ internal sealed class MyCamForm : Form
         orientationControlButton.Location = new Point(326, 58);
         orientationControlButton.Click += async (_, _) => await SendControlAndResetPreviewAsync("/control/orientation");
 
+        phonePreviewControlButton.Text = "폰 미리보기";
+        phonePreviewControlButton.Size = new Size(118, 32);
+        phonePreviewControlButton.Location = new Point(434, 58);
+        phonePreviewControlButton.Click += async (_, _) => await SendControlAndResetPreviewAsync("/control/phone-preview");
+
         bottomLabel.AutoSize = false;
         bottomLabel.TextAlign = ContentAlignment.MiddleLeft;
         bottomLabel.Location = new Point(24, 94);
@@ -309,7 +315,7 @@ internal sealed class MyCamForm : Form
         footerPanel.Controls.AddRange(new Control[]
         {
             installButton, decodeModeBox, zoomControlLabel, zoomSlider, autoFocusButton, resolutionBox,
-            mirrorControlButton, flashControlButton, switchPhoneCameraButton, orientationControlButton,
+            mirrorControlButton, flashControlButton, switchPhoneCameraButton, orientationControlButton, phonePreviewControlButton,
             bottomLabel
         });
 
@@ -978,11 +984,13 @@ internal sealed class MyCamForm : Form
         flashControlButton.Enabled = !status.FrontCamera;
         switchPhoneCameraButton.Text = status.FrontCamera ? "전면 카메라" : "후면 카메라";
         orientationControlButton.Text = status.Portrait ? "세로 모드" : "가로 모드";
+        phonePreviewControlButton.Text = status.PhonePreviewEnabled ? "폰 미리보기 켬" : "폰 미리보기 끔";
 
         SetButtonActive(mirrorControlButton, status.MirrorOutput);
         SetButtonActive(flashControlButton, status.FlashEnabled && !status.FrontCamera);
         SetButtonActive(switchPhoneCameraButton, status.FrontCamera);
         SetButtonActive(orientationControlButton, status.Portrait);
+        SetButtonActive(phonePreviewControlButton, status.PhonePreviewEnabled);
     }
 
     private static void SetButtonActive(Button button, bool active)
@@ -1369,6 +1377,7 @@ internal sealed class PhoneStatus
     public bool Portrait { get; set; }
     public bool FrontCamera { get; set; }
     public bool JpegMjpegEnabled { get; set; }
+    public bool PhonePreviewEnabled { get; set; } = true;
     public bool TouchFocusLocked { get; set; }
     public bool MirrorOutput { get; set; }
     public bool FlashEnabled { get; set; }

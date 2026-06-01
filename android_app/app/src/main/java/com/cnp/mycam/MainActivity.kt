@@ -100,6 +100,7 @@ class MainActivity : ComponentActivity() {
     private var usePortraitMode = false
     private var useFrontCamera = false
     private var jpegMjpegEnabled = false
+    private var phonePreviewEnabled = true
     private var mirrorOutput = false
     private var flashEnabled = false
     private var selectedZoomRatio = 1f
@@ -142,6 +143,7 @@ class MainActivity : ComponentActivity() {
         usePortraitMode = loadUsePortraitMode()
         useFrontCamera = loadUseFrontCamera()
         jpegMjpegEnabled = loadJpegMjpegEnabled()
+        phonePreviewEnabled = loadPhonePreviewEnabled()
         mirrorOutput = loadMirrorOutput()
         flashEnabled = loadFlashEnabled()
         selectedZoomRatio = loadZoomRatio()
@@ -600,6 +602,23 @@ class MainActivity : ComponentActivity() {
         closeSettings()
     }
 
+    private fun setPhonePreviewEnabled(enabled: Boolean) {
+        if (phonePreviewEnabled == enabled) {
+            updateStatusText("")
+            return
+        }
+
+        phonePreviewEnabled = enabled
+        savePhonePreviewEnabled()
+        if (!phonePreviewEnabled) {
+            phonePreviewImage.setImageDrawable(null)
+            phonePreviewImage.visibility = View.GONE
+            phonePreviewFrameStore.clear()
+        }
+        updateStatusText(if (phonePreviewEnabled) "폰 미리보기를 켭니다." else "폰 미리보기를 끕니다.")
+        restartCamera(0)
+    }
+
     private fun restartCamera(delayMs: Long = 250L) {
         if (isDestroying) return
         val generation = ++cameraGeneration
@@ -628,11 +647,12 @@ class MainActivity : ComponentActivity() {
         h264ChunkStore.resetForNewClient()
         camera2Pipeline?.stop()
         val phonePreviewSurface = gpuPreviewSurface?.takeIf {
+            phonePreviewEnabled &&
             it.isValid && gpuPreviewWidth > 0 && gpuPreviewHeight > 0
         }
         val useGpuPhonePreview = phonePreviewSurface != null
-        val enableCpuImages = jpegMjpegEnabled || !useGpuPhonePreview
-        phonePreviewImage.visibility = if (useGpuPhonePreview) View.GONE else View.VISIBLE
+        val enableCpuImages = jpegMjpegEnabled || (phonePreviewEnabled && !useGpuPhonePreview)
+        phonePreviewImage.visibility = if (phonePreviewEnabled && !useGpuPhonePreview) View.VISIBLE else View.GONE
         val streamMirrorHorizontal = effectiveStreamMirrorHorizontal()
         camera2Pipeline = Camera2Pipeline(
             context = this,
@@ -694,7 +714,8 @@ class MainActivity : ComponentActivity() {
         val phonePreviewRotationDegrees = phonePreviewRotationDegrees()
         val jpegRotationDegrees = if (usePortraitMode) 90 else 0
         val now = System.nanoTime()
-        val useCpuPhonePreview = gpuPreviewSurface?.isValid != true || gpuPreviewWidth <= 0 || gpuPreviewHeight <= 0
+        val useCpuPhonePreview = phonePreviewEnabled &&
+            (gpuPreviewSurface?.isValid != true || gpuPreviewWidth <= 0 || gpuPreviewHeight <= 0)
         if (useCpuPhonePreview && now - lastPhonePreviewAtNs >= phonePreviewFrameIntervalNs) {
             updatePhonePreview(image, phonePreviewRotationDegrees)
             lastPhonePreviewAtNs = now
@@ -1193,6 +1214,13 @@ class MainActivity : ComponentActivity() {
                     }
                     true
                 }
+                "/control/phone-preview" -> {
+                    val enabled = query["enabled"].toControlBoolean()
+                    runOnUiThread {
+                        setPhonePreviewEnabled(enabled ?: !phonePreviewEnabled)
+                    }
+                    true
+                }
                 "/control/restart" -> {
                     runOnUiThread { restartCamera(0) }
                     true
@@ -1272,6 +1300,7 @@ class MainActivity : ComponentActivity() {
             put("portrait", usePortraitMode)
             put("frontCamera", useFrontCamera)
             put("jpegMjpegEnabled", jpegMjpegEnabled)
+            put("phonePreviewEnabled", phonePreviewEnabled)
             put("touchFocusLocked", touchFocusLocked)
             put("mirrorOutput", mirrorOutput)
             put("flashEnabled", flashEnabled)
@@ -1411,6 +1440,18 @@ class MainActivity : ComponentActivity() {
         getSharedPreferences("mycam", MODE_PRIVATE)
             .edit()
             .putBoolean("jpeg_mjpeg_enabled", jpegMjpegEnabled)
+            .apply()
+    }
+
+    private fun loadPhonePreviewEnabled(): Boolean {
+        return getSharedPreferences("mycam", MODE_PRIVATE)
+            .getBoolean("phone_preview_enabled", true)
+    }
+
+    private fun savePhonePreviewEnabled() {
+        getSharedPreferences("mycam", MODE_PRIVATE)
+            .edit()
+            .putBoolean("phone_preview_enabled", phonePreviewEnabled)
             .apply()
     }
 
