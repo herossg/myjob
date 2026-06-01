@@ -14,6 +14,7 @@ import android.graphics.YuvImage
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.Image
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
@@ -694,6 +695,7 @@ class MainActivity : ComponentActivity() {
         previewView.visibility = if (phonePreviewEnabled) View.VISIBLE else View.INVISIBLE
         phonePreviewImage.visibility = if (phonePreviewEnabled && !useGpuPhonePreview) View.VISIBLE else View.GONE
         val streamMirrorHorizontal = effectiveStreamMirrorHorizontal()
+        val selectedRearCamera = selectedRearCameraOptionOrNull()
         camera2Pipeline = Camera2Pipeline(
             context = this,
             chunkStore = h264ChunkStore,
@@ -716,7 +718,8 @@ class MainActivity : ComponentActivity() {
         ).also { pipeline ->
             pipeline.start(
                 useFrontCamera = useFrontCamera,
-                backCameraId = selectedBackCameraIdOrNull(),
+                backCameraId = selectedRearCamera?.openCameraId,
+                physicalBackCameraId = selectedRearCamera?.physicalCameraId,
                 width = streamResolution.width,
                 height = streamResolution.height,
                 bitRate = streamResolution.bitRate,
@@ -751,7 +754,7 @@ class MainActivity : ComponentActivity() {
         return StreamResolution("preview", previewWidth, previewHeight, streamResolution.bitRate)
     }
 
-    private fun selectedBackCameraIdOrNull(): String? {
+    private fun selectedRearCameraOptionOrNull(): RearCameraOption? {
         val options = rearCameraOptions()
         if (options.isEmpty()) return null
         val selected = options.firstOrNull { it.id == selectedRearCameraId } ?: options.first()
@@ -759,32 +762,71 @@ class MainActivity : ComponentActivity() {
             selectedRearCameraId = selected.id
             saveSelectedRearCameraId()
         }
-        return selected.id
+        return selected
     }
 
     private fun rearCameraOptions(): List<RearCameraOption> {
         return runCatching {
-            cameraManager.cameraIdList.mapNotNull { cameraId ->
+            cameraManager.cameraIdList.flatMap { cameraId ->
                 val characteristics = cameraManager.getCameraCharacteristics(cameraId)
                 if (characteristics.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) {
-                    return@mapNotNull null
+                    return@flatMap emptyList()
                 }
 
-                val focalLength = characteristics
-                    .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    ?.maxOrNull() ?: 0f
-                val maxZoom = characteristics
-                    .get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
-                    ?.coerceAtLeast(1f) ?: 1f
-                val flashAvailable = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-                RearCameraOption(
-                    id = cameraId,
-                    focalLength = focalLength,
-                    maxZoom = maxZoom,
-                    flashAvailable = flashAvailable,
+                val options = mutableListOf(
+                    RearCameraOption(
+                        id = "open:$cameraId",
+                        openCameraId = cameraId,
+                        physicalCameraId = null,
+                        focalLength = focalLengthOf(characteristics),
+                        maxZoom = maxZoomOf(characteristics),
+                        flashAvailable = flashAvailableOf(characteristics),
+                    ),
                 )
-            }.sortedWith(compareBy<RearCameraOption> { it.focalLength }.thenBy { it.id })
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    characteristics.physicalCameraIds.forEach { physicalCameraId ->
+                        val physicalCharacteristics = runCatching {
+                            cameraManager.getCameraCharacteristics(physicalCameraId)
+                        }.getOrNull() ?: return@forEach
+                        val physicalFacing = physicalCharacteristics.get(CameraCharacteristics.LENS_FACING)
+                        if (physicalFacing != CameraCharacteristics.LENS_FACING_BACK) {
+                            return@forEach
+                        }
+                        options.add(
+                            RearCameraOption(
+                                id = "physical:$cameraId:$physicalCameraId",
+                                openCameraId = cameraId,
+                                physicalCameraId = physicalCameraId,
+                                focalLength = focalLengthOf(physicalCharacteristics),
+                                maxZoom = maxZoomOf(physicalCharacteristics),
+                                flashAvailable = flashAvailableOf(physicalCharacteristics),
+                            ),
+                        )
+                    }
+                }
+
+                options
+            }
+                .distinctBy { it.id }
+                .sortedWith(compareBy<RearCameraOption> { it.focalLength }.thenBy { it.id })
         }.getOrDefault(emptyList())
+    }
+
+    private fun focalLengthOf(characteristics: CameraCharacteristics): Float {
+        return characteristics
+            .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            ?.maxOrNull() ?: 0f
+    }
+
+    private fun maxZoomOf(characteristics: CameraCharacteristics): Float {
+        return characteristics
+            .get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+            ?.coerceAtLeast(1f) ?: 1f
+    }
+
+    private fun flashAvailableOf(characteristics: CameraCharacteristics): Boolean {
+        return characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
     }
 
     private fun handleCamera2Image(image: Image) {
@@ -1369,7 +1411,8 @@ class MainActivity : ComponentActivity() {
         val baseResolution = selectedResolution
         val h264Stats = h264ChunkStore.latestStats()
         val rearCameras = rearCameraOptions()
-        val selectedRearIndex = rearCameras.indexOfFirst { it.id == selectedBackCameraIdOrNull() }
+        val selectedRearCamera = selectedRearCameraOptionOrNull()
+        val selectedRearIndex = rearCameras.indexOfFirst { it.id == selectedRearCamera?.id }
         val resolutions = JSONArray()
         resolutionOptions.forEachIndexed { index, resolution ->
             resolutions.put(JSONObject().apply {
@@ -1385,6 +1428,9 @@ class MainActivity : ComponentActivity() {
             rearCameraArray.put(JSONObject().apply {
                 put("index", index)
                 put("id", camera.id)
+                put("openCameraId", camera.openCameraId)
+                put("physicalCameraId", camera.physicalCameraId ?: "")
+                put("physical", camera.physicalCameraId != null)
                 put("label", camera.label(index))
                 put("focalLength", camera.focalLength.toDouble())
                 put("maxZoom", camera.maxZoom.toDouble())
@@ -1621,13 +1667,16 @@ class MainActivity : ComponentActivity() {
 
     private data class RearCameraOption(
         val id: String,
+        val openCameraId: String,
+        val physicalCameraId: String?,
         val focalLength: Float,
         val maxZoom: Float,
         val flashAvailable: Boolean,
     ) {
         fun label(index: Int): String {
             val focal = if (focalLength > 0f) String.format("%.1fmm", focalLength) else "렌즈"
-            return "후면 ${index + 1} · $focal · ${String.format("%.1f", maxZoom)}x"
+            val source = if (physicalCameraId == null) "기본" else "물리"
+            return "후면 ${index + 1} · $focal · ${String.format("%.1f", maxZoom)}x · $source"
         }
     }
 

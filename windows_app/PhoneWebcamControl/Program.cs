@@ -1448,6 +1448,9 @@ internal sealed class PhoneCameraOption
 {
     public int Index { get; set; }
     public string Id { get; set; } = "";
+    public string OpenCameraId { get; set; } = "";
+    public string PhysicalCameraId { get; set; } = "";
+    public bool Physical { get; set; }
     public string Label { get; set; } = "";
     public double FocalLength { get; set; }
     public double MaxZoom { get; set; }

@@ -12,8 +12,11 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
@@ -24,6 +27,7 @@ import androidx.core.content.ContextCompat
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import java.util.concurrent.Executor
 
 class Camera2Pipeline(
     private val context: Context,
@@ -57,11 +61,13 @@ class Camera2Pipeline(
     private var currentWidth = 0
     private var currentHeight = 0
     private var targetFpsRange: Range<Int>? = null
+    private var selectedPhysicalCameraId: String? = null
 
     @SuppressLint("MissingPermission")
     fun start(
         useFrontCamera: Boolean,
         backCameraId: String?,
+        physicalBackCameraId: String?,
         width: Int,
         height: Int,
         bitRate: Int,
@@ -95,7 +101,13 @@ class Camera2Pipeline(
 
         try {
             val cameraId = findCameraId(useFrontCamera, backCameraId)
-            val selectedCharacteristics = cameraManager.getCameraCharacteristics(cameraId)
+            selectedPhysicalCameraId = if (!useFrontCamera) physicalBackCameraId?.takeIf { it.isNotBlank() } else null
+            val openedCharacteristics = cameraManager.getCameraCharacteristics(cameraId)
+            val selectedCharacteristics = selectedPhysicalCameraId
+                ?.let { physicalId ->
+                    runCatching { cameraManager.getCameraCharacteristics(physicalId) }.getOrNull()
+                }
+                ?: openedCharacteristics
             characteristics = selectedCharacteristics
             activeArray = selectedCharacteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             maxZoomRatio = selectedCharacteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
@@ -108,6 +120,7 @@ class Camera2Pipeline(
             flashAvailable = selectedCharacteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             flashEnabled = enableFlash && flashAvailable && !useFrontCamera
             zoomRatio = zoomRatio.coerceIn(1f, maxZoomRatio)
+            Log.i(tag, "Opening camera=$cameraId physical=${selectedPhysicalCameraId ?: "none"}")
 
             val cameraWidth = max(width, height)
             val cameraHeight = min(width, height)
@@ -212,6 +225,7 @@ class Camera2Pipeline(
         cameraInputSurface = null
         requestBuilder = null
         targetFpsRange = null
+        selectedPhysicalCameraId = null
         flashEnabled = false
         flashAvailable = false
         oldThread?.quitSafely()
@@ -268,6 +282,10 @@ class Camera2Pipeline(
             return
         }
 
+        if (createPhysicalSessionIfNeeded(device, generation, encoderSurface, readerSurface)) {
+            return
+        }
+
         val outputSurfaces = mutableListOf(encoderSurface)
         if (readerSurface != null) {
             outputSurfaces.add(readerSurface)
@@ -310,6 +328,90 @@ class Camera2Pipeline(
             },
             handler,
         )
+    }
+
+    private fun createPhysicalSessionIfNeeded(
+        device: CameraDevice,
+        generation: Int,
+        encoderSurface: Surface,
+        readerSurface: Surface?,
+    ): Boolean {
+        val physicalCameraId = selectedPhysicalCameraId
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || physicalCameraId.isNullOrBlank()) {
+            return false
+        }
+
+        val outputs = mutableListOf(
+            OutputConfiguration(encoderSurface).apply {
+                setPhysicalCameraId(physicalCameraId)
+            },
+        )
+        if (readerSurface != null) {
+            outputs.add(
+                OutputConfiguration(readerSurface).apply {
+                    setPhysicalCameraId(physicalCameraId)
+                },
+            )
+        }
+
+        val callbackExecutor = Executor { command ->
+            val callbackHandler = handler
+            if (callbackHandler != null) {
+                callbackHandler.post(command)
+            } else {
+                command.run()
+            }
+        }
+
+        val stateCallback = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(configuredSession: CameraCaptureSession) {
+                if (!isCurrentGeneration(generation)) {
+                    configuredSession.close()
+                    return
+                }
+                session = configuredSession
+                try {
+                    requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        addTarget(encoderSurface)
+                        if (readerSurface != null) {
+                            addTarget(readerSurface)
+                        }
+                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                        set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                        set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+                        set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
+                        applyTargetFpsRange(this)
+                        setFlashMode(this)
+                    }
+                    updateRepeatingRequest()
+                    onStarted(1f, maxZoomRatio)
+                } catch (error: Throwable) {
+                    onError(error)
+                }
+            }
+
+            override fun onConfigureFailed(configuredSession: CameraCaptureSession) {
+                onError(RuntimeException("Camera2 세션 구성에 실패했습니다."))
+            }
+        }
+
+        Log.i(tag, "Creating physical camera session: $physicalCameraId")
+        try {
+            device.createCaptureSession(
+                SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    outputs,
+                    callbackExecutor,
+                    stateCallback,
+                ),
+            )
+        } catch (error: Throwable) {
+            onError(error)
+        }
+        return true
     }
 
     private fun updateRepeatingRequest() {
