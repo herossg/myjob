@@ -11,6 +11,8 @@ import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.graphics.YuvImage
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.Image
 import android.os.Bundle
 import android.os.SystemClock
@@ -49,6 +51,7 @@ class MainActivity : ComponentActivity() {
     private val streamFrameIntervalNs = 1_000_000_000L / streamFps
     private val jpegFrameIntervalNs = 1_000_000_000L / 10
     private val phonePreviewFrameIntervalNs = 1_000_000_000L / 12
+    private val cameraManager by lazy { getSystemService(CameraManager::class.java) }
     private val resolutionOptions = listOf(
         StreamResolution("640 x 360", 640, 360, 4_000_000),
         StreamResolution("960 x 540", 960, 540, 6_000_000),
@@ -99,6 +102,7 @@ class MainActivity : ComponentActivity() {
     private var selectedResolutionIndex = 0
     private var usePortraitMode = false
     private var useFrontCamera = false
+    private var selectedRearCameraId = ""
     private var jpegMjpegEnabled = false
     private var phonePreviewEnabled = true
     private var mirrorOutput = false
@@ -142,6 +146,7 @@ class MainActivity : ComponentActivity() {
         selectedResolutionIndex = loadResolutionIndex()
         usePortraitMode = loadUsePortraitMode()
         useFrontCamera = loadUseFrontCamera()
+        selectedRearCameraId = loadSelectedRearCameraId()
         jpegMjpegEnabled = loadJpegMjpegEnabled()
         phonePreviewEnabled = loadPhonePreviewEnabled()
         mirrorOutput = loadMirrorOutput()
@@ -593,6 +598,29 @@ class MainActivity : ComponentActivity() {
         restartCamera()
     }
 
+    private fun setRearCameraIndex(index: Int): Boolean {
+        val options = rearCameraOptions()
+        val option = options.getOrNull(index) ?: return false
+        selectedRearCameraId = option.id
+        saveSelectedRearCameraId()
+        useFrontCamera = false
+        saveUseFrontCamera()
+        mirrorOutput = loadMirrorOutput()
+        if (flashEnabled && option.flashAvailable.not()) {
+            flashEnabled = false
+            saveFlashEnabled()
+        }
+        selectedZoomRatio = 1f
+        saveZoomRatio()
+        resetAutoFocus()
+        cameraButton.text = cameraButtonLabel()
+        updateControlButtons()
+        updateStatusText("후면 카메라를 변경합니다.")
+        closeSettings()
+        restartCamera()
+        return true
+    }
+
     private fun toggleJpegMjpeg() {
         jpegMjpegEnabled = !jpegMjpegEnabled
         saveJpegMjpegEnabled()
@@ -688,6 +716,7 @@ class MainActivity : ComponentActivity() {
         ).also { pipeline ->
             pipeline.start(
                 useFrontCamera = useFrontCamera,
+                backCameraId = selectedBackCameraIdOrNull(),
                 width = streamResolution.width,
                 height = streamResolution.height,
                 bitRate = streamResolution.bitRate,
@@ -720,6 +749,42 @@ class MainActivity : ComponentActivity() {
             .coerceAtLeast(2)
             .let { if (it % 2 == 0) it else it - 1 }
         return StreamResolution("preview", previewWidth, previewHeight, streamResolution.bitRate)
+    }
+
+    private fun selectedBackCameraIdOrNull(): String? {
+        val options = rearCameraOptions()
+        if (options.isEmpty()) return null
+        val selected = options.firstOrNull { it.id == selectedRearCameraId } ?: options.first()
+        if (selected.id != selectedRearCameraId) {
+            selectedRearCameraId = selected.id
+            saveSelectedRearCameraId()
+        }
+        return selected.id
+    }
+
+    private fun rearCameraOptions(): List<RearCameraOption> {
+        return runCatching {
+            cameraManager.cameraIdList.mapNotNull { cameraId ->
+                val characteristics = cameraManager.getCameraCharacteristics(cameraId)
+                if (characteristics.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) {
+                    return@mapNotNull null
+                }
+
+                val focalLength = characteristics
+                    .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.maxOrNull() ?: 0f
+                val maxZoom = characteristics
+                    .get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+                    ?.coerceAtLeast(1f) ?: 1f
+                val flashAvailable = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                RearCameraOption(
+                    id = cameraId,
+                    focalLength = focalLength,
+                    maxZoom = maxZoom,
+                    flashAvailable = flashAvailable,
+                )
+            }.sortedWith(compareBy<RearCameraOption> { it.focalLength }.thenBy { it.id })
+        }.getOrDefault(emptyList())
     }
 
     private fun handleCamera2Image(image: Image) {
@@ -1215,6 +1280,22 @@ class MainActivity : ComponentActivity() {
                     }
                     true
                 }
+                "/control/rear-camera" -> {
+                    val index = query["index"]?.toIntOrNull()
+                    val id = query["id"]
+                    val options = rearCameraOptions()
+                    val targetIndex = when {
+                        index != null -> index
+                        id != null -> options.indexOfFirst { it.id == id }
+                        else -> -1
+                    }
+                    if (targetIndex !in options.indices) {
+                        false
+                    } else {
+                        runOnUiThread { setRearCameraIndex(targetIndex) }
+                        true
+                    }
+                }
                 "/control/orientation" -> {
                     val portrait = query["portrait"].toControlBoolean()
                     runOnUiThread {
@@ -1287,6 +1368,8 @@ class MainActivity : ComponentActivity() {
         val streamResolution = currentStreamResolution
         val baseResolution = selectedResolution
         val h264Stats = h264ChunkStore.latestStats()
+        val rearCameras = rearCameraOptions()
+        val selectedRearIndex = rearCameras.indexOfFirst { it.id == selectedBackCameraIdOrNull() }
         val resolutions = JSONArray()
         resolutionOptions.forEachIndexed { index, resolution ->
             resolutions.put(JSONObject().apply {
@@ -1295,6 +1378,17 @@ class MainActivity : ComponentActivity() {
                 put("width", resolution.width)
                 put("height", resolution.height)
                 put("bitRate", resolution.bitRate)
+            })
+        }
+        val rearCameraArray = JSONArray()
+        rearCameras.forEachIndexed { index, camera ->
+            rearCameraArray.put(JSONObject().apply {
+                put("index", index)
+                put("id", camera.id)
+                put("label", camera.label(index))
+                put("focalLength", camera.focalLength.toDouble())
+                put("maxZoom", camera.maxZoom.toDouble())
+                put("flashAvailable", camera.flashAvailable)
             })
         }
 
@@ -1311,6 +1405,9 @@ class MainActivity : ComponentActivity() {
             put("baseHeight", baseResolution.height)
             put("portrait", usePortraitMode)
             put("frontCamera", useFrontCamera)
+            put("rearCameraIndex", selectedRearIndex.coerceAtLeast(0))
+            put("rearCameraId", rearCameras.getOrNull(selectedRearIndex)?.id ?: "")
+            put("rearCameraLabel", rearCameras.getOrNull(selectedRearIndex)?.label(selectedRearIndex) ?: "후면")
             put("jpegMjpegEnabled", jpegMjpegEnabled)
             put("phonePreviewEnabled", phonePreviewEnabled)
             put("touchFocusLocked", touchFocusLocked)
@@ -1326,6 +1423,7 @@ class MainActivity : ComponentActivity() {
             put("lastH264FrameEncodedUnixMs", h264Stats?.encodedAtUnixMs ?: 0L)
             put("lastH264FrameBytes", h264Stats?.sizeBytes ?: 0)
             put("resolutions", resolutions)
+            put("rearCameras", rearCameraArray)
         }.toString()
     }
 
@@ -1443,6 +1541,19 @@ class MainActivity : ComponentActivity() {
             .apply()
     }
 
+    private fun loadSelectedRearCameraId(): String {
+        return getSharedPreferences("mycam", MODE_PRIVATE)
+            .getString("selected_rear_camera_id", "")
+            .orEmpty()
+    }
+
+    private fun saveSelectedRearCameraId() {
+        getSharedPreferences("mycam", MODE_PRIVATE)
+            .edit()
+            .putString("selected_rear_camera_id", selectedRearCameraId)
+            .apply()
+    }
+
     private fun loadJpegMjpegEnabled(): Boolean {
         return getSharedPreferences("mycam", MODE_PRIVATE)
             .getBoolean("jpeg_mjpeg_enabled", false)
@@ -1506,6 +1617,18 @@ class MainActivity : ComponentActivity() {
             .edit()
             .putFloat("zoom_ratio", selectedZoomRatio)
             .apply()
+    }
+
+    private data class RearCameraOption(
+        val id: String,
+        val focalLength: Float,
+        val maxZoom: Float,
+        val flashAvailable: Boolean,
+    ) {
+        fun label(index: Int): String {
+            val focal = if (focalLength > 0f) String.format("%.1fmm", focalLength) else "렌즈"
+            return "후면 ${index + 1} · $focal · ${String.format("%.1f", maxZoom)}x"
+        }
     }
 
     private data class StreamResolution(

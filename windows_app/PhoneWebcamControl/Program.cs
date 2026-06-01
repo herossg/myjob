@@ -54,6 +54,7 @@ internal sealed class MyCamForm : Form
     private readonly Button switchPhoneCameraButton = new();
     private readonly Button orientationControlButton = new();
     private readonly Button phonePreviewControlButton = new();
+    private readonly ComboBox rearCameraBox = new();
     private readonly ComboBox resolutionBox = new();
     private readonly ComboBox decodeModeBox = new();
     private readonly CheckBox autoUsbCheck = new();
@@ -80,6 +81,7 @@ internal sealed class MyCamForm : Form
     private bool installing;
     private bool allowExit;
     private bool updatingResolutionBox;
+    private bool updatingRearCameraBox;
     private bool controlsHidden;
     private Rectangle restoreBounds;
     private FormWindowState restoreWindowState;
@@ -305,6 +307,11 @@ internal sealed class MyCamForm : Form
         phonePreviewControlButton.Location = new Point(434, 58);
         phonePreviewControlButton.Click += async (_, _) => await SendControlAndResetPreviewAsync("/control/phone-preview");
 
+        rearCameraBox.DropDownStyle = ComboBoxStyle.DropDownList;
+        rearCameraBox.Size = new Size(210, 32);
+        rearCameraBox.Location = new Point(560, 59);
+        rearCameraBox.SelectedIndexChanged += async (_, _) => await ChangeRearCameraAsync();
+
         bottomLabel.AutoSize = false;
         bottomLabel.TextAlign = ContentAlignment.MiddleLeft;
         bottomLabel.Location = new Point(24, 94);
@@ -315,7 +322,7 @@ internal sealed class MyCamForm : Form
         footerPanel.Controls.AddRange(new Control[]
         {
             installButton, decodeModeBox, zoomControlLabel, zoomSlider, autoFocusButton, resolutionBox,
-            mirrorControlButton, flashControlButton, switchPhoneCameraButton, orientationControlButton, phonePreviewControlButton,
+            mirrorControlButton, flashControlButton, switchPhoneCameraButton, orientationControlButton, phonePreviewControlButton, rearCameraBox,
             bottomLabel
         });
 
@@ -820,6 +827,12 @@ internal sealed class MyCamForm : Form
         ResetVirtualPreviewCapture();
     }
 
+    private async Task ChangeRearCameraAsync()
+    {
+        if (updatingRearCameraBox || rearCameraBox.SelectedItem is not CameraOptionItem item) return;
+        await SendControlAndResetPreviewAsync("/control/rear-camera?index=" + item.Index.ToString(CultureInfo.InvariantCulture));
+    }
+
     private async Task RefreshPhoneStatusAsync()
     {
         try
@@ -842,10 +855,11 @@ internal sealed class MyCamForm : Form
             }
 
             UpdateResolutionBox(status);
+            UpdateRearCameraBox(status);
             UpdateZoomControls(status);
             UpdatePhoneControlButtons(status);
             var focus = status.TouchFocusLocked ? "터치 고정" : "자동";
-            var camera = status.FrontCamera ? "전면" : "후면";
+            var camera = status.FrontCamera ? "전면" : (string.IsNullOrWhiteSpace(status.RearCameraLabel) ? "후면" : status.RearCameraLabel);
             var mode = status.JpegMjpegEnabled ? "H.264 + JPEG/MJPEG" : "H.264 Only";
             bottomLabel.Text =
                 $"ADB: {adbPath ?? "찾는 중"}   스트림: {(streamOk ? "연결됨" : "대기")}   " +
@@ -934,6 +948,30 @@ internal sealed class MyCamForm : Form
         {
             resolutionBox.EndUpdate();
             updatingResolutionBox = false;
+        }
+    }
+
+    private void UpdateRearCameraBox(PhoneStatus status)
+    {
+        updatingRearCameraBox = true;
+        try
+        {
+            rearCameraBox.BeginUpdate();
+            rearCameraBox.Items.Clear();
+            foreach (var camera in status.RearCameras)
+            {
+                rearCameraBox.Items.Add(new CameraOptionItem(camera.Index, camera.Label));
+            }
+            if (rearCameraBox.Items.Count > 0)
+            {
+                rearCameraBox.SelectedIndex = Math.Clamp(status.RearCameraIndex, 0, rearCameraBox.Items.Count - 1);
+            }
+            rearCameraBox.Enabled = !status.FrontCamera && rearCameraBox.Items.Count > 1;
+        }
+        finally
+        {
+            rearCameraBox.EndUpdate();
+            updatingRearCameraBox = false;
         }
     }
 
@@ -1376,6 +1414,9 @@ internal sealed class PhoneStatus
     public int Height { get; set; }
     public bool Portrait { get; set; }
     public bool FrontCamera { get; set; }
+    public int RearCameraIndex { get; set; }
+    public string RearCameraId { get; set; } = "";
+    public string RearCameraLabel { get; set; } = "";
     public bool JpegMjpegEnabled { get; set; }
     public bool PhonePreviewEnabled { get; set; } = true;
     public bool TouchFocusLocked { get; set; }
@@ -1391,6 +1432,7 @@ internal sealed class PhoneStatus
     public long LastH264FrameEncodedUnixMs { get; set; }
     public int LastH264FrameBytes { get; set; }
     public List<PhoneResolution> Resolutions { get; set; } = [];
+    public List<PhoneCameraOption> RearCameras { get; set; } = [];
 }
 
 internal sealed class PhoneResolution
@@ -1402,7 +1444,23 @@ internal sealed class PhoneResolution
     public int BitRate { get; set; }
 }
 
+internal sealed class PhoneCameraOption
+{
+    public int Index { get; set; }
+    public string Id { get; set; } = "";
+    public string Label { get; set; } = "";
+    public double FocalLength { get; set; }
+    public double MaxZoom { get; set; }
+    public bool FlashAvailable { get; set; }
+}
+
 internal sealed class ResolutionOptionItem(int index, string label)
+{
+    public int Index { get; } = index;
+    public override string ToString() => label;
+}
+
+internal sealed class CameraOptionItem(int index, string label)
 {
     public int Index { get; } = index;
     public override string ToString() => label;

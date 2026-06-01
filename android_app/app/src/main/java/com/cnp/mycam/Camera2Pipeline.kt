@@ -61,6 +61,7 @@ class Camera2Pipeline(
     @SuppressLint("MissingPermission")
     fun start(
         useFrontCamera: Boolean,
+        backCameraId: String?,
         width: Int,
         height: Int,
         bitRate: Int,
@@ -93,7 +94,7 @@ class Camera2Pipeline(
         handler = Handler(thread!!.looper)
 
         try {
-            val cameraId = findCameraId(useFrontCamera)
+            val cameraId = findCameraId(useFrontCamera, backCameraId)
             val selectedCharacteristics = cameraManager.getCameraCharacteristics(cameraId)
             characteristics = selectedCharacteristics
             activeArray = selectedCharacteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
@@ -347,11 +348,20 @@ class Camera2Pipeline(
         }
     }
 
-    private fun findCameraId(useFrontCamera: Boolean): String {
+    private fun findCameraId(useFrontCamera: Boolean, preferredBackCameraId: String?): String {
         val targetFacing = if (useFrontCamera) {
             CameraCharacteristics.LENS_FACING_FRONT
         } else {
             CameraCharacteristics.LENS_FACING_BACK
+        }
+        if (!useFrontCamera && !preferredBackCameraId.isNullOrBlank()) {
+            val preferredFacing = runCatching {
+                cameraManager.getCameraCharacteristics(preferredBackCameraId)
+                    .get(CameraCharacteristics.LENS_FACING)
+            }.getOrNull()
+            if (preferredFacing == CameraCharacteristics.LENS_FACING_BACK) {
+                return preferredBackCameraId
+            }
         }
         return cameraManager.cameraIdList.firstOrNull { cameraId ->
             cameraManager.getCameraCharacteristics(cameraId)
