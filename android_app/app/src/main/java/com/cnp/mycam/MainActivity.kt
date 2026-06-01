@@ -244,7 +244,7 @@ class MainActivity : ComponentActivity() {
                     gpuPreviewWidth = 0
                     gpuPreviewHeight = 0
                     if (::phonePreviewImage.isInitialized) {
-                        phonePreviewImage.visibility = View.VISIBLE
+                        phonePreviewImage.visibility = if (phonePreviewEnabled) View.VISIBLE else View.GONE
                     }
                     return true
                 }
@@ -347,6 +347,7 @@ class MainActivity : ComponentActivity() {
         settingsPanel = buildSettingsPanel()
 
         val layout = FrameLayout(this).apply {
+            setBackgroundColor(0xFF000000.toInt())
             addView(
                 previewView,
                 FrameLayout.LayoutParams(
@@ -393,6 +394,7 @@ class MainActivity : ComponentActivity() {
             )
         }
         setContentView(layout)
+        applyPhonePreviewVisibility()
         applyBottomInsetPadding()
     }
 
@@ -610,13 +612,22 @@ class MainActivity : ComponentActivity() {
 
         phonePreviewEnabled = enabled
         savePhonePreviewEnabled()
+        applyPhonePreviewVisibility()
+        updateStatusText(if (phonePreviewEnabled) "폰 미리보기를 켭니다." else "폰 미리보기를 끕니다.")
+        restartCamera(0)
+    }
+
+    private fun applyPhonePreviewVisibility() {
+        if (!::previewView.isInitialized || !::phonePreviewImage.isInitialized) return
+
+        previewView.visibility = if (phonePreviewEnabled) View.VISIBLE else View.INVISIBLE
         if (!phonePreviewEnabled) {
             phonePreviewImage.setImageDrawable(null)
             phonePreviewImage.visibility = View.GONE
             phonePreviewFrameStore.clear()
+            focusRing.animate().cancel()
+            focusRing.alpha = 0f
         }
-        updateStatusText(if (phonePreviewEnabled) "폰 미리보기를 켭니다." else "폰 미리보기를 끕니다.")
-        restartCamera(0)
     }
 
     private fun restartCamera(delayMs: Long = 250L) {
@@ -652,6 +663,7 @@ class MainActivity : ComponentActivity() {
         }
         val useGpuPhonePreview = phonePreviewSurface != null
         val enableCpuImages = jpegMjpegEnabled || (phonePreviewEnabled && !useGpuPhonePreview)
+        previewView.visibility = if (phonePreviewEnabled) View.VISIBLE else View.INVISIBLE
         phonePreviewImage.visibility = if (phonePreviewEnabled && !useGpuPhonePreview) View.VISIBLE else View.GONE
         val streamMirrorHorizontal = effectiveStreamMirrorHorizontal()
         camera2Pipeline = Camera2Pipeline(
