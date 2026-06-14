@@ -1,3 +1,7 @@
+# MyCam
+
+> Current continuation guide: see `HANDOVER.md` first. The notes below are old MVP-era notes and may not fully match the current Camera2 / Windows virtual camera implementation.
+
 # Android Phone Webcam MVP
 
 Android phone camera -> USB or Wi-Fi H.264 stream -> Windows PC preview / virtual camera output.
